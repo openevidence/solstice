@@ -196,6 +196,146 @@ def _extract_col(X: np.ndarray | sp.spmatrix, col: int) -> np.ndarray:
     return np.asarray(X[:, col], dtype=np.float64).ravel()
 
 
+def _hmt_svd_from_matmat(matmat, rmatmat, n_rows: int, n_cols: int, k: int, n_iter: int = 2, seed: int = 0):
+    """Matrix-free Halko-Martinsson-Tropp randomized SVD using explicit matmat/rmatmat closures."""
+    rng_svd = np.random.default_rng(seed)
+    q_dim = min(k + 10, n_rows - 1, n_cols)
+    Omega = rng_svd.normal(0.0, 1.0, size=(n_cols, q_dim))
+    Q, _ = np.linalg.qr(matmat(Omega), mode="reduced")
+    for _ in range(n_iter):
+        Qz, _ = np.linalg.qr(rmatmat(Q), mode="reduced")
+        Q, _ = np.linalg.qr(matmat(Qz), mode="reduced")
+    B_mat = rmatmat(Q).T
+    Ub, s_b, Vt_b = np.linalg.svd(B_mat, full_matrices=False)
+    k_eff = min(k, Ub.shape[1])
+    return (Q @ Ub[:, :k_eff]).astype(np.float64), s_b[:k_eff].astype(np.float64), Vt_b[:k_eff, :].astype(np.float64)
+
+
+def _prepare_sparse_transcriptome_state(
+    X_csc: sp.csc_matrix,
+    W_geo: np.ndarray,
+    any_untargeted: bool,
+    control_neighborhood_composition: bool,
+    discover_downstream_program: bool,
+    seed: int,
+):
+    """Matrix-free sparse GCV residualization, PCs, MP subspace, and OOF pool without densifying (N, G)."""
+    N, G = X_csc.shape
+    X_f64 = X_csc if X_csc.dtype == np.float64 else X_csc.astype(np.float64)
+    W_arr = np.asarray(W_geo, dtype=np.float64)
+    col_sc = np.sqrt(np.mean(W_arr ** 2, axis=0))
+    keep_c = col_sc > 1e-12
+    if np.any(keep_c):
+        Wa = np.hstack([np.ones((N, 1), dtype=np.float64), W_arr[:, keep_c] / col_sc[keep_c][None, :]])
+    else:
+        Wa = np.ones((N, 1), dtype=np.float64)
+
+    G_mat = Wa.T @ Wa
+    s2, V = np.linalg.eigh(G_mat)
+    s2_max = max(float(s2[-1]), 1e-12)
+    pos = s2 > (s2_max * 1e-12)
+    s2, V = s2[pos], V[:, pos]
+    s = np.sqrt(s2)
+
+    WtY = np.asarray(Wa.T @ X_f64, dtype=np.float64)
+    y_norm2 = np.asarray(X_f64.power(2).sum(axis=0), dtype=np.float64).ravel()
+    VtWtY = V.T @ WtY
+    UtY = VtWtY / s[:, None]
+    UtY2 = UtY ** 2
+    perp_norm2 = np.maximum(0.0, y_norm2 - np.sum(UtY2, axis=0))
+
+    alphas = s2_max * np.logspace(-8, 1, 25)
+    gcv_vals = np.empty((len(alphas), G), dtype=np.float64)
+    for ai, a in enumerate(alphas):
+        shrink = s2 / (s2 + a)
+        df = float(np.sum(shrink))
+        denom = max(1.0 - df / N, 1e-3) ** 2
+        rss = perp_norm2 + np.sum(((1.0 - shrink)[:, None] ** 2) * UtY2, axis=0)
+        gcv_vals[ai] = rss / denom
+
+    best_idx = np.argmin(gcv_vals, axis=0)
+    Beta = np.empty((Wa.shape[1], G), dtype=np.float64)
+    for bi in np.unique(best_idx):
+        cols = best_idx == bi
+        Beta[:, cols] = V @ (VtWtY[:, cols] / (s2[:, None] + alphas[bi]))
+
+    y_res_sum = WtY[0, :] - (G_mat[0, :] @ Beta)
+    y_res_sq = np.maximum(
+        0.0,
+        y_norm2 - 2.0 * np.sum(Beta * WtY, axis=0) + np.sum(Beta * (G_mat @ Beta), axis=0),
+    )
+    sd_y = np.sqrt(np.maximum(y_res_sq / float(N) - (y_res_sum / float(N)) ** 2, 0.0))
+    inv_sd = np.where(sd_y > 1e-8, 1.0 / np.maximum(sd_y, 1e-8), 0.0)
+
+    k_pc = min(6, G - 1, N - 1)
+    if k_pc >= 1 and int(np.sum(sd_y > 1e-8)) >= 1:
+        def _res_matmat(V_mat: np.ndarray) -> np.ndarray:
+            Vs = V_mat * inv_sd[:, None]
+            return np.asarray(X_f64 @ Vs) - Wa @ (Beta @ Vs)
+
+        def _res_rmatmat(U_mat: np.ndarray) -> np.ndarray:
+            return (np.asarray(X_f64.T @ U_mat) - Beta.T @ (Wa.T @ U_mat)) * inv_sd[:, None]
+
+        U_y, s_y, _ = _hmt_svd_from_matmat(_res_matmat, _res_rmatmat, N, G, k=k_pc, n_iter=2, seed=seed)
+        Y_pc_top = U_y * s_y[None, :]
+    else:
+        Y_pc_top = np.zeros((N, max(k_pc, 1)), dtype=np.float64)
+
+    Z_state = None
+    oof_pool_idx = None
+    Y_pool_raw = None
+    if any_untargeted:
+        mu_x = np.asarray(X_f64.mean(axis=0), dtype=np.float64).ravel()
+        ex2_x = np.asarray(X_f64.power(2).mean(axis=0), dtype=np.float64).ravel()
+        var_x = np.maximum(ex2_x - mu_x ** 2, 0.0)
+        sd_x = np.sqrt(var_x)
+
+        if control_neighborhood_composition:
+            ok = sd_x > 1e-8
+            G_ok = int(np.sum(ok))
+            if G_ok < 2:
+                Z_state = np.zeros((N, 1), dtype=np.float64)
+            else:
+                Xk = X_f64[:, ok]
+                mu_k = mu_x[ok]
+                inv_sd_k = 1.0 / sd_x[ok]
+                k_mp = min(36, N - 1, G_ok - 1)
+
+                def _mp_matmat(V_mat: np.ndarray) -> np.ndarray:
+                    Vs = V_mat * inv_sd_k[:, None]
+                    return np.asarray(Xk @ Vs) - (mu_k @ Vs)[None, :]
+
+                def _mp_rmatmat(U_mat: np.ndarray) -> np.ndarray:
+                    return (np.asarray(Xk.T @ U_mat) - np.outer(mu_k, U_mat.sum(axis=0))) * inv_sd_k[:, None]
+
+                Uz, sz, _ = _hmt_svd_from_matmat(_mp_matmat, _mp_rmatmat, N, G_ok, k=k_mp, n_iter=2, seed=seed)
+                tau_mp = np.sqrt(float(N)) + np.sqrt(float(G_ok))
+                r_exact = int(np.sum(sz > tau_mp))
+                r_use = int(np.clip(r_exact, min(8, k_mp), min(28, k_mp)))
+                Z_state = Uz[:, :r_use] * sz[:r_use][None, :]
+                Z_state /= np.maximum(np.std(Z_state, axis=0, keepdims=True), 1e-8)
+
+        if discover_downstream_program:
+            active_genes = np.where(sd_y > 1e-8)[0]
+            if len(active_genes) > 1500:
+                oof_pool_idx = active_genes[np.argsort(var_x[active_genes])[::-1][:1500]]
+            else:
+                oof_pool_idx = active_genes
+            X_pool = X_f64[:, oof_pool_idx].toarray().astype(np.float64)
+            Y_pool_raw = (X_pool - Wa @ Beta[:, oof_pool_idx]) * inv_sd[None, oof_pool_idx]
+
+    return {
+        "X_f64": X_f64,
+        "Wa": Wa,
+        "Beta": Beta,
+        "inv_sd": inv_sd,
+        "Y_pc_top": Y_pc_top,
+        "Z_state": Z_state,
+        "oof_pool_idx": oof_pool_idx,
+        "Y_pool_raw": Y_pool_raw,
+    }
+
+
 def _rin_squared_matrix(T_mat: np.ndarray) -> np.ndarray:
     """Exact Blom rank-inverse-normal chi^2_1 variance transform (zero arbitrary Winsor cap)."""
     N, K = T_mat.shape
@@ -283,8 +423,11 @@ def find_signaling(
     any_untargeted = any(p["targets"] is None for p in parsed)
     need_transcriptome = prior_free or any_untargeted
     X_csc = X.tocsc() if sp.issparse(X) else None
+    use_matrix_free_sparse = (
+        need_transcriptome and (X_csc is not None) and (float(N) * float(G) > 1.2e8)
+    )
     X_dense = None
-    if need_transcriptome:
+    if need_transcriptome and not use_matrix_free_sparse:
         X_dense = X.toarray().astype(np.float64) if sp.issparse(X) else np.asarray(X, dtype=np.float64)
 
     def get_col(idx: int) -> np.ndarray:
@@ -318,44 +461,70 @@ def find_signaling(
             u_dL_map[(li, s_idx)] = udL[:, j]
 
     Y_res_all = None
+    sparse_state = None
     Y_pc_top = None
     Y_oof_base = None
     oof_pool_idx = None
     U_nbr_map = None
     half_a = half_b = None
     if need_transcriptome:
-        Y_res_all, _ = gcv_ridge_residual(W_geo, X_dense, device=dev)
-        sd_y = np.std(Y_res_all, axis=0)
-        Y_res_all = np.where(sd_y[None, :] > 1e-8, Y_res_all / np.maximum(sd_y[None, :], 1e-8), 0.0)
-        k_pc = min(6, G - 1, N - 1)
-        U_y, s_y, _ = randomized_svd(Y_res_all, n_components=k_pc, n_iter=2, random_state=seed)
-        Y_pc_top = U_y * s_y[None, :]
+        if use_matrix_free_sparse:
+            sparse_state = _prepare_sparse_transcriptome_state(
+                X_csc, W_geo, any_untargeted, control_neighborhood_composition, discover_downstream_program, seed
+            )
+            Y_pc_top = sparse_state["Y_pc_top"]
+            if any_untargeted:
+                if control_neighborhood_composition:
+                    Z_state = sparse_state["Z_state"]
+                    U_nbr_map = {
+                        s_idx: cross_fitted_field(dec, Z_state, float(slam), fold_ids, n_folds=n_folds, is_contact=(s_idx == 0))
+                        for s_idx, slam in enumerate(scale_lams)
+                    }
+                if discover_downstream_program:
+                    oof_pool_idx = sparse_state["oof_pool_idx"]
+                    Y_pool_raw = sparse_state["Y_pool_raw"]
+                    if U_nbr_map is not None:
+                        s_m = min(2, len(scale_lams) - 1)
+                        s_l = min(4, len(scale_lams) - 1)
+                        W_oof_nbr = np.hstack([W_geo, U_nbr_map[0], U_nbr_map[s_m], U_nbr_map[s_l]])
+                        Y_oof_base, _ = gcv_ridge_residual(W_oof_nbr, Y_pool_raw, device=dev)
+                    else:
+                        Y_oof_base = Y_pool_raw
+                    Y_oof_base /= np.maximum(np.std(Y_oof_base, axis=0, keepdims=True), 1e-8)
+                    half_a, half_b = _spatial_checkerboard_halves(dec.coords, dec.h0, dec.L_omega)
+        else:
+            Y_res_all, _ = gcv_ridge_residual(W_geo, X_dense, device=dev)
+            sd_y = np.std(Y_res_all, axis=0)
+            Y_res_all = np.where(sd_y[None, :] > 1e-8, Y_res_all / np.maximum(sd_y[None, :], 1e-8), 0.0)
+            k_pc = min(6, G - 1, N - 1)
+            U_y, s_y, _ = randomized_svd(Y_res_all, n_components=k_pc, n_iter=2, random_state=seed)
+            Y_pc_top = U_y * s_y[None, :]
 
-        if any_untargeted:
-            if control_neighborhood_composition:
-                Z_state, _ = exact_mp_subspace(X_dense, k_max=36, min_rank=8, max_rank=28, seed=seed)
-                U_nbr_map = {
-                    s_idx: cross_fitted_field(dec, Z_state, float(slam), fold_ids, n_folds=n_folds, is_contact=(s_idx == 0))
-                    for s_idx, slam in enumerate(scale_lams)
-                }
+            if any_untargeted:
+                if control_neighborhood_composition:
+                    Z_state, _ = exact_mp_subspace(X_dense, k_max=36, min_rank=8, max_rank=28, seed=seed)
+                    U_nbr_map = {
+                        s_idx: cross_fitted_field(dec, Z_state, float(slam), fold_ids, n_folds=n_folds, is_contact=(s_idx == 0))
+                        for s_idx, slam in enumerate(scale_lams)
+                    }
 
-            if discover_downstream_program:
-                var_x = np.var(X_dense, axis=0)
-                active_genes = np.where(sd_y > 1e-8)[0]
-                if len(active_genes) > 1500:
-                    oof_pool_idx = active_genes[np.argsort(var_x[active_genes])[::-1][:1500]]
-                else:
-                    oof_pool_idx = active_genes
-                Y_pool_raw = Y_res_all[:, oof_pool_idx]
-                if U_nbr_map is not None:
-                    s_m = min(2, len(scale_lams) - 1)
-                    s_l = min(4, len(scale_lams) - 1)
-                    W_oof_nbr = np.hstack([W_geo, U_nbr_map[0], U_nbr_map[s_m], U_nbr_map[s_l]])
-                    Y_oof_base, _ = gcv_ridge_residual(W_oof_nbr, Y_pool_raw, device=dev)
-                else:
-                    Y_oof_base = Y_pool_raw
-                Y_oof_base /= np.maximum(np.std(Y_oof_base, axis=0, keepdims=True), 1e-8)
-                half_a, half_b = _spatial_checkerboard_halves(dec.coords, dec.h0, dec.L_omega)
+                if discover_downstream_program:
+                    var_x = np.var(X_dense, axis=0)
+                    active_genes = np.where(sd_y > 1e-8)[0]
+                    if len(active_genes) > 1500:
+                        oof_pool_idx = active_genes[np.argsort(var_x[active_genes])[::-1][:1500]]
+                    else:
+                        oof_pool_idx = active_genes
+                    Y_pool_raw = Y_res_all[:, oof_pool_idx]
+                    if U_nbr_map is not None:
+                        s_m = min(2, len(scale_lams) - 1)
+                        s_l = min(4, len(scale_lams) - 1)
+                        W_oof_nbr = np.hstack([W_geo, U_nbr_map[0], U_nbr_map[s_m], U_nbr_map[s_l]])
+                        Y_oof_base, _ = gcv_ridge_residual(W_oof_nbr, Y_pool_raw, device=dev)
+                    else:
+                        Y_oof_base = Y_pool_raw
+                    Y_oof_base /= np.maximum(np.std(Y_oof_base, axis=0, keepdims=True), 1e-8)
+                    half_a, half_b = _spatial_checkerboard_halves(dec.coords, dec.h0, dec.L_omega)
 
     rows_out = []
     downstream_mat = np.zeros((len(parsed), G), dtype=np.float64) if prior_free else None
@@ -568,7 +737,12 @@ def find_signaling(
 
         if prior_free and downstream_mat is not None:
             wn = best_inst / max(float(np.std(best_inst)), 1e-8)
-            downstream_mat[p_idx] = (wn @ Y_res_all) / N
+            if sparse_state is not None:
+                wn_X = np.asarray(wn @ sparse_state["X_f64"], dtype=np.float64).ravel()
+                wn_Wa = wn @ sparse_state["Wa"]
+                downstream_mat[p_idx] = ((wn_X - wn_Wa @ sparse_state["Beta"]) * sparse_state["inv_sd"]) / N
+            else:
+                downstream_mat[p_idx] = (wn @ Y_res_all) / N
 
         born_t, born_p = np.nan, np.nan
         if test_born_shadowing and t_idxs is not None:

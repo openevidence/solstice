@@ -2,6 +2,7 @@
 High-level SOLSTICE estimator and seamless AnnData / Scanpy interface.
 """
 from __future__ import annotations
+import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -12,16 +13,20 @@ from .ccc import find_signaling, CCCResult
 
 
 def _is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
-    """Detect non-negative raw UMI integer counts cleanly on a sample of entries."""
+    """Detect non-negative raw UMI integer counts cleanly across all rows."""
     vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
     if len(vals) == 0:
         return False
-    sample = vals[: min(len(vals), 50_000)]
+    step = max(1, len(vals) // 50_000)
+    sample = vals[::step][:50_000]
     if float(np.min(sample)) < 0.0:
         return False
-    max_val = float(np.max(sample))
     is_int = bool(np.all(np.abs(sample - np.rint(sample)) <= 1e-6))
-    return is_int and (max_val > 30.0)
+    if not is_int:
+        return False
+    max_val = float(np.max(vals)) if len(vals) <= 5_000_000 else float(np.max(sample))
+    min_val = float(np.min(vals)) if len(vals) <= 5_000_000 else float(np.min(sample))
+    return (min_val >= 0.0) and (max_val > 30.0)
 
 
 class SOLSTICE:
@@ -134,8 +139,9 @@ class SOLSTICE:
         self._anndata_normalized_ = bool(do_norm)
 
         if do_norm:
+            import anndata as ad
             import scanpy as sc
-            ad_tmp = adata.copy()
+            ad_tmp = ad.AnnData(X=adata.X.copy())
             sc.pp.normalize_total(ad_tmp, target_sum=1e4)
             sc.pp.log1p(ad_tmp)
             X = ad_tmp.X
@@ -174,17 +180,56 @@ class SOLSTICE:
                 adata.uns["solstice_ccc_downstream"] = ccc.downstream_matrix
         return adata
 
-    def transform_anndata(self, adata_new, spatial_key: str = "spatial"):
+    def transform_anndata(self, adata_new, spatial_key: str = "spatial", fill_missing_genes: bool = True):
         """Exact zero-drift out-of-sample projection onto a new AnnData slide using persisted fit normalization."""
         if self.gene_names_ is None:
             raise RuntimeError("Call fit_anndata() before transform_anndata().")
-        ad_al = adata_new[:, self.gene_names_].copy()
-        X = ad_al.X
+        if spatial_key not in adata_new.obsm:
+            raise KeyError(f"adata_new.obsm[{spatial_key!r}] not found.")
+        fit_genes = pd.Index(self.gene_names_)
+        new_vars = pd.Index(adata_new.var_names)
+        missing = fit_genes.difference(new_vars)
+        if len(missing) == 0:
+            X = adata_new[:, self.gene_names_].X.copy()
+        else:
+            if not fill_missing_genes:
+                raise KeyError(
+                    f"adata_new is missing {len(missing)}/{len(fit_genes)} fitted genes "
+                    f"(first 5: {list(missing[:5])})."
+                )
+            overlap_pos = new_vars.get_indexer(fit_genes)
+            valid_mask = overlap_pos >= 0
+            if int(np.sum(valid_mask)) == 0:
+                raise ValueError("adata_new shares 0 genes with the fitted model.")
+            warnings.warn(
+                f"adata_new is missing {len(missing)}/{len(fit_genes)} fitted genes; zero-filling missing columns.",
+                UserWarning,
+                stacklevel=2,
+            )
+            X_src = adata_new.X
+            src_cols = overlap_pos[valid_mask]
+            dst_cols = np.where(valid_mask)[0]
+            if sp.issparse(X_src):
+                X_sub = X_src.tocsc()[:, src_cols]
+                col_counts = np.zeros(len(fit_genes), dtype=np.int64)
+                col_counts[dst_cols] = np.diff(X_sub.indptr)
+                indptr = np.concatenate([[0], np.cumsum(col_counts)])
+                X = sp.csc_matrix(
+                    (X_sub.data.copy(), X_sub.indices.copy(), indptr),
+                    shape=(adata_new.n_obs, len(fit_genes)),
+                ).tocsr()
+            else:
+                X_arr = np.asarray(X_src)
+                X = np.zeros((adata_new.n_obs, len(fit_genes)), dtype=X_arr.dtype)
+                X[:, dst_cols] = X_arr[:, src_cols]
+
         if self._anndata_normalized_:
+            import anndata as ad
             import scanpy as sc
-            sc.pp.normalize_total(ad_al, target_sum=1e4)
-            sc.pp.log1p(ad_al)
-            X = ad_al.X
+            ad_tmp = ad.AnnData(X=X)
+            sc.pp.normalize_total(ad_tmp, target_sum=1e4)
+            sc.pp.log1p(ad_tmp)
+            X = ad_tmp.X
         coords = np.asarray(adata_new.obsm[spatial_key], dtype=np.float64)
         res = self.transform(X, coords)
         adata_new.obs["solstice_domain"] = pd.Categorical(res.domains.astype(str))
