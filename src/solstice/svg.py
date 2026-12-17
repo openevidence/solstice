@@ -112,14 +112,17 @@ def find_svgs(
     # Native 2D or 3D Window-Debiased Whittle null spectrum on Nyquist grid
     grid = NyquistGrid(dec.coords, dec.h0, dec.L_omega)
     k_norm = np.sqrt(grid.k2)
-    k_valid = (k_norm > 1.0 / (grid.L_omega + 1e-8)) & (k_norm <= 0.45 / grid.h0)
+    k_nyq = 0.5 / grid.dx
+    k_hi = min(0.45 / grid.h0, 0.90 * k_nyq)
+    k_valid = (k_norm > 1.0 / (grid.L_omega + 1e-8)) & (k_norm <= k_hi) & grid.unique_mask
     n_modes = int(np.sum(k_valid))
+    real_valid = grid.real_mask[k_valid]
     P_null = np.zeros_like(grid.k2)
     for p_i in range(n_half):
         P_null += np.abs(rfftn(grid.spread_1d(Z_p1[:, p_i]))) ** 2
         P_null += np.abs(rfftn(grid.spread_1d(Z_p2[:, p_i]))) ** 2
     P_null /= (2.0 * n_half)
-    k_bins = np.linspace(0.0, 0.5 / grid.h0, 40)
+    k_bins = np.linspace(0.0, min(0.5 / grid.h0, k_nyq), 40)
     P_rad = np.full_like(grid.k2, float(np.median(P_null[k_valid])) if np.any(k_valid) else 1.0)
     for bi in range(len(k_bins) - 1):
         mb = (k_norm >= k_bins[bi]) & (k_norm < k_bins[bi + 1])
@@ -132,7 +135,6 @@ def find_svgs(
     p_glob_min = np.ones(G, dtype=np.float64)
     p_gkf_min = np.ones(G, dtype=np.float64)
     p_whit_arr = np.ones(G, dtype=np.float64)
-    bnd_frac = np.zeros(G, dtype=np.float64)
 
     for g0 in range(0, G, batch_genes):
         g1 = min(G, g0 + batch_genes)
@@ -189,19 +191,16 @@ def find_svgs(
         for j in range(gb):
             if valid_col[j] and n_modes > 0:
                 Sg = (np.abs(rfftn(grid.spread_1d(R_int[:, j]))) ** 2) / P_rad
-                s_max = float(np.max(Sg[k_valid]))
-                pw = float(np.clip(1.0 - np.exp(-n_modes * np.exp(-s_max)), 1e-300, 1.0 - 1e-4))
+                sg_v = Sg[k_valid]
+                p_modes = np.where(
+                    real_valid,
+                    2.0 * norm.sf(np.sqrt(np.maximum(sg_v, 0.0))),
+                    np.exp(-sg_v),
+                )
+                p_min = float(np.clip(np.min(p_modes), 1e-300, 1.0 - 1e-12))
+                pw = float(np.clip(-np.expm1(n_modes * np.log1p(-p_min)), 1e-300, 1.0 - 1e-4))
                 P_all[-1, g0 + j] = pw
                 p_whit_arr[g0 + j] = pw
-
-        if edge_integrity is not None:
-            u_e, v_e = dec.edges[:, 0], dec.edges[:, 1]
-            wall_w = np.maximum(0.0, 1.0 - edge_integrity)
-            if float(np.sum(wall_w)) > 1e-6:
-                d_edge2 = (GR[0][u_e] - GR[0][v_e]) ** 2
-                num_w = wall_w @ d_edge2
-                den_w = np.sum(d_edge2, axis=0) + 1e-12
-                bnd_frac[g0:g1] = num_w / den_w
 
     pvals = acat_combine(P_all, axis=0)
     qvals = bh_fdr(pvals)

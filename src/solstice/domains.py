@@ -244,6 +244,8 @@ class DomainModel:
     def _spherical_charbonnier_at(self, dec: SpatialComplex, M_lift: np.ndarray, lam_star: float):
         U_h1 = dec.solve_resolvent(M_lift, lam=lam_star)
         U_at = U_h1 / np.maximum(np.linalg.norm(U_h1, axis=1, keepdims=True), 1e-8)
+        if dec.E == 0:
+            return U_at, U_h1, np.ones(0, dtype=np.float64)
         u_e, v_e = dec.edges[:, 0], dec.edges[:, 1]
         v_edge = np.ones(dec.E, dtype=np.float64)
         for _ in range(2):

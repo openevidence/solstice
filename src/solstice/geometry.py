@@ -70,23 +70,27 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     edges = edges[keep]
     elen = np.maximum(elen[keep], 1e-8)
 
-    e_tri_u = np.concatenate([simplices[:, 0], simplices[:, 1], simplices[:, 2]])
-    e_tri_v = np.concatenate([simplices[:, 1], simplices[:, 2], simplices[:, 0]])
-    opp = np.concatenate([simplices[:, 2], simplices[:, 0], simplices[:, 1]])
-    du = coords2d[e_tri_u] - coords2d[opp]
-    dv = coords2d[e_tri_v] - coords2d[opp]
-    dot_uv = np.sum(du * dv, axis=1)
-    cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
-    cot = np.clip(dot_uv / np.maximum(cross_uv, 1e-12), 0.0, 20.0)
-    eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
-    W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
-    star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
-
-    tri_area = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
     e_max_tri = np.maximum.reduce([
         np.linalg.norm(p1 - p0, axis=1), np.linalg.norm(p2 - p1, axis=1), np.linalg.norm(p0 - p2, axis=1)
     ])
     good_tri = e_max_tri <= void_cut
+    if np.any(good_tri) and len(edges) > 0:
+        st = simplices[good_tri]
+        e_tri_u = np.concatenate([st[:, 0], st[:, 1], st[:, 2]])
+        e_tri_v = np.concatenate([st[:, 1], st[:, 2], st[:, 0]])
+        opp = np.concatenate([st[:, 2], st[:, 0], st[:, 1]])
+        du = coords2d[e_tri_u] - coords2d[opp]
+        dv = coords2d[e_tri_v] - coords2d[opp]
+        dot_uv = np.sum(du * dv, axis=1)
+        cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
+        cot = np.clip(dot_uv / np.maximum(cross_uv, 1e-12), 0.0, 20.0)
+        eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
+        W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
+        star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
+    else:
+        star1 = np.full(len(edges), 0.05, dtype=np.float64)
+
+    tri_area = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
     star0 = np.zeros(N, dtype=np.float64)
     if np.any(good_tri):
         ta = tri_area[good_tri] / 3.0
@@ -577,6 +581,12 @@ class NyquistGrid:
             kx = fftfreq(self.shape[0], d=self.dx)
             ky = rfftfreq(self.shape[1], d=self.dx)
             self.k2 = kx[:, None] ** 2 + ky[None, :] ** 2
+            nx, ny = self.shape
+            ix_g = np.arange(nx)[:, None]
+            iy_g = np.arange(ny // 2 + 1)[None, :]
+            self_conj_y = (iy_g == 0) | (iy_g == ny // 2)
+            self.unique_mask = (~self_conj_y) | (ix_g <= nx // 2)
+            self.real_mask = self_conj_y & ((ix_g == 0) | (ix_g == nx // 2))
         else:
             ny, nz = self.shape[1], self.shape[2]
             for ox in (0, 1):
@@ -591,6 +601,15 @@ class NyquistGrid:
             ky = fftfreq(self.shape[1], d=self.dx)
             kz = rfftfreq(self.shape[2], d=self.dx)
             self.k2 = kx[:, None, None] ** 2 + ky[None, :, None] ** 2 + kz[None, None, :] ** 2
+            nx = self.shape[0]
+            ix_g = np.arange(nx)[:, None, None]
+            iy_g = np.arange(ny)[None, :, None]
+            iz_g = np.arange(nz // 2 + 1)[None, None, :]
+            self_conj_z = (iz_g == 0) | (iz_g == nz // 2)
+            self_conj_x = (ix_g == 0) | (ix_g == nx // 2)
+            self_conj_y = (iy_g == 0) | (iy_g == ny // 2)
+            self.unique_mask = (~self_conj_z) | ((ix_g > 0) & (ix_g < nx // 2)) | (self_conj_x & (iy_g <= ny // 2))
+            self.real_mask = self_conj_z & self_conj_x & self_conj_y
 
     def spread_1d(self, f: np.ndarray) -> np.ndarray:
         g = np.zeros(int(np.prod(self.shape)), dtype=np.float64)
