@@ -16,9 +16,8 @@ from .svg import SVGResult
 _CATEGORY_NAMES = np.array(["domain_gradient", "periodic_striated", "focal_hotspot"])
 
 
-def _focal_windows(coords: np.ndarray, spacing: float) -> list[sp.csr_matrix]:
+def _focal_windows(coords: np.ndarray, spacing: float, tree: cKDTree) -> list[sp.csr_matrix]:
     ndim = coords.shape[1]
-    tree = cKDTree(coords)
     radius = spacing
     diameter_bound = np.linalg.norm(np.ptp(coords, axis=0))
     scales = []
@@ -38,10 +37,44 @@ def _focal_windows(coords: np.ndarray, spacing: float) -> list[sp.csr_matrix]:
     return scales
 
 
+def _projection_directions(coords: np.ndarray, tree: cKDTree) -> list[np.ndarray]:
+    """Use physical neighborhood directions as well as coordinate directions."""
+    directions = list(np.eye(coords.shape[1]))
+    distance, neighbors = tree.query(coords, k=2)
+    valid = distance[:, 1] > 0
+    if not valid.any():
+        return directions
+    edges = (coords[neighbors[valid, 1]] - coords[valid]) / distance[valid, 1, None]
+    if coords.shape[1] == 2:
+        # Fourfold and sixfold bond orientation describe square and hexagonal
+        # capture lattices even when registered at an oblique angle.
+        z = edges[:, 0] + 1j * edges[:, 1]
+        harmonics = (4, 6)
+        order = np.array([np.mean(z**power) for power in harmonics])
+        best = int(np.argmax(np.abs(order)))
+        if abs(order[best]) <= np.finfo(float).eps:
+            return directions
+        symmetry = harmonics[best]
+        angles = np.angle(order[best]) / symmetry + (2 * np.pi / symmetry) * np.arange(symmetry // 2)
+        physical = np.column_stack((np.cos(angles), np.sin(angles)))
+    else:
+        _, physical = np.linalg.eigh(edges.T @ edges)
+        physical = physical.T
+    tolerance = 16 * np.finfo(float).eps
+    for direction in physical:
+        if np.max(np.abs(np.asarray(directions) @ direction)) < 1 - tolerance:
+            directions.append(direction)
+    return directions
+
+
 def _spatial_windows(coords: np.ndarray, spacing: float):
     coords = coords - coords.min(axis=0)
     broad, periodic = [], []
-    for axis, span in zip(coords.T, np.ptp(coords, axis=0)):
+    tree = cKDTree(coords)
+    for direction in _projection_directions(coords, tree):
+        axis = coords @ direction
+        axis -= axis.min()
+        span = float(axis.max())
         if span <= spacing:
             continue
         extent = span + spacing
@@ -63,7 +96,7 @@ def _spatial_windows(coords: np.ndarray, spacing: float):
                                   shape=(len(boundaries), len(coords) + 1))
             periodic.append((order, masks))
     axes = sp.csr_matrix(np.stack(broad), dtype=np.float32) if broad else None
-    return axes, periodic, _focal_windows(coords, spacing)
+    return axes, periodic, _focal_windows(coords, spacing, tree)
 
 
 def _rarefy(counts: sp.csr_matrix, depths: np.ndarray, rng: np.random.Generator) -> sp.csc_matrix:
