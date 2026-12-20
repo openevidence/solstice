@@ -9,10 +9,11 @@ import scipy.sparse as sp
 from .geometry import SpatialComplex
 from .domains import DomainModel, DomainResult
 from .svg import find_svgs, SVGResult
+from ._count_svg import find_count_svgs
 from .ccc import find_signaling, CCCResult
 
 
-def _is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
+def _is_raw_integer_counts(X: np.ndarray | sp.spmatrix, *, exact: bool = False) -> bool:
     """Detect non-negative integer raw counts across all entries (no prefix bias, no max > 30 assay failure)."""
     vals = X.data if sp.issparse(X) else np.asarray(X).ravel()
     if len(vals) == 0:
@@ -26,6 +27,8 @@ def _is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
         return False
     if np.issubdtype(vals.dtype, np.integer):
         return True
+    if exact:
+        return max_val < 2**63 and bool(np.all(vals == np.rint(vals)))
     return bool(np.all(np.abs(vals - np.rint(vals)) <= 1e-6))
 
 
@@ -194,7 +197,10 @@ class SOLSTICE:
         }
 
         if run_svgs:
-            svg_res = self.find_svgs(X, gene_names=gene_names, batch_genes=batch_genes)
+            if do_norm and _is_raw_integer_counts(adata.X, exact=True):
+                svg_res = find_count_svgs(self.complex_, adata.X, gene_names, self.seed, batch_genes)
+            else:
+                svg_res = self.find_svgs(X, gene_names=gene_names, batch_genes=batch_genes)
             adata.var["solstice_svg_pval"] = svg_res.pvals
             adata.var["solstice_svg_qval"] = svg_res.qvals
             adata.var["solstice_svg_category"] = svg_res.categories
