@@ -50,13 +50,15 @@ def _has_cuda():
 @pytest.mark.parametrize("device", [
     "cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _has_cuda(), reason="requires CUDA")),
 ])
-@pytest.mark.parametrize("samples", [1, 2])
-def test_svg_depth_gradient_preserves_planted_signal(device, samples):
+@pytest.mark.parametrize(("samples", "angle"), [(1, 0), (2, 0), (1, 37)])
+def test_svg_depth_gradient_preserves_planted_signal(device, samples, angle):
     ad = pytest.importorskip("anndata")
     X, coords, sample_ids = _counts_with_depth_and_spikes(samples)
     counts = X if samples == 1 else sp.csr_matrix(X)
     study = ad.AnnData(counts)
-    study.obsm["spatial"] = coords
+    phi = np.deg2rad(angle)
+    rotation = np.array([[np.cos(phi), -np.sin(phi)], [np.sin(phi), np.cos(phi)]])
+    study.obsm["spatial"] = coords @ rotation.T
     study.obs["sample"] = sample_ids.astype(str)
 
     SOLSTICE(device=device, seed=0).fit_anndata(
