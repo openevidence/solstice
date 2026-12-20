@@ -103,8 +103,8 @@ def _rarefy(counts: sp.csr_matrix, depths: np.ndarray, rng: np.random.Generator)
     return counts.tocsc()
 
 
-def _two_sided_tail(observed: np.ndarray, total: np.ndarray, area: np.ndarray, n: int) -> np.ndarray:
-    """Sum probabilities of 2x2 tables no more likely than the observed table."""
+def _two_sided_logtail(observed: np.ndarray, total: np.ndarray, area: np.ndarray, n: int) -> np.ndarray:
+    """Log probability of 2x2 tables no more likely than the observed table."""
     mode = np.clip((area + 1) * (total + 1) // (n + 2), 0, np.minimum(area, total))
     log_pmf = hypergeom.logpmf(observed, n, total, area)
     reflect = observed < mode
@@ -124,19 +124,30 @@ def _two_sided_tail(observed: np.ndarray, total: np.ndarray, area: np.ndarray, n
     upper = hypergeom.sf(observed - 1, n, total, area)
     lower = hypergeom.cdf(lo, n, total, area)
     at_mode = hypergeom.logpmf(mode, n, total, area) <= log_pmf + tolerance
-    # The observed table is in the tail even when the tail routine underflows.
-    return np.where(at_mode, 1, np.clip(np.maximum(upper, np.exp(log_pmf)) + lower,
-                                        np.finfo(float).tiny, 1))
+    p = np.minimum(1, np.maximum(upper, np.exp(log_pmf)) + lower)
+    tiny = np.finfo(float).tiny
+    log_p = np.log(np.maximum(p, tiny))
+    underflow = (p <= tiny) & ~at_mode
+    if underflow.any():
+        obs = observed[underflow]
+        genes = total[underflow]
+        sites = area[underflow]
+        # The observed table remains part of the tail even when a survival
+        # probability cannot be represented in linear floating point.
+        log_upper = np.maximum(hypergeom.logsf(obs - 1, n, genes, sites), log_pmf[underflow])
+        log_lower = hypergeom.logcdf(lo[underflow], n, genes, sites)
+        log_p[underflow] = np.minimum(0, np.logaddexp(log_upper, log_lower))
+    return np.where(at_mode, 0, log_p)
 
 
 def _log_choose(table, n, k):
     return table[n] - table[k] - table[n - k]
 
 
-def _minimum_tails(window, area, values, total, log_factorial, limit, cuda):
+def _minimum_logtails(window, area, values, total, log_factorial, limit, cuda):
     """Evaluate exact tails only where the observed mass could improve the minimum."""
     n = len(log_factorial) - 1
-    result = np.ones(len(total))
+    result = np.zeros(len(total))
     if cuda:
         observed = (window @ values).round().to(torch.int64)
     else:
@@ -160,7 +171,7 @@ def _minimum_tails(window, area, values, total, log_factorial, limit, cuda):
             return result
         args = np.column_stack((observed[rows, cols], total[cols], area[rows, 0]))
     tables, inverse = np.unique(args, axis=0, return_inverse=True)
-    values = _two_sided_tail(*tables.T, n)
+    values = _two_sided_logtail(*tables.T, n)
     np.minimum.at(result, cols, values[inverse.ravel()])
     return result
 
@@ -180,7 +191,7 @@ def _prepare_block(masks, area, factor, batch, device):
         yield block, block_area, factor
 
 
-def _test_pool(counts, windows, spot_indices, adjustment, batch_genes, pvalues, device):
+def _test_pool(counts, windows, spot_indices, adjustment, batch_genes, log_pvalues, device):
     n, genes = counts.shape
     cuda = device == "cuda"
     log_factorial = gammaln(np.arange(n + 1, dtype=np.float64) + 1)
@@ -235,13 +246,14 @@ def _test_pool(counts, windows, spot_indices, adjustment, batch_genes, pvalues, 
                 else:
                     values = np.zeros((n + 1, stop-start), dtype=np.float64)
                     np.cumsum(hits[order], axis=0, dtype=np.float64, out=values[1:])
-            current = pvalues[family, start:stop]
+            current = log_pvalues[family, start:stop]
             for masks, area, factor in windows_g:
-                limit = np.log(np.maximum(current, np.finfo(float).tiny)) - np.log(factor)
+                log_factor = np.log(factor)
+                limit = current - log_factor
                 if cuda:
                     limit = torch.as_tensor(limit, device=device)
-                tested = _minimum_tails(masks, area, values, total, log_factorial, limit, cuda)
-                np.minimum(current, tested * factor, out=current)
+                tested = _minimum_logtails(masks, area, values, total, log_factorial, limit, cuda)
+                np.minimum(current, tested + log_factor, out=current)
 
 
 def find_count_svgs(
@@ -253,7 +265,7 @@ def find_count_svgs(
 ) -> SVGResult:
     """Test spatial association after conditioning on observed library depth."""
     rng = np.random.default_rng(seed)
-    pvalues = np.ones((len(_CATEGORY_NAMES), counts.shape[1]))
+    log_pvalues = np.zeros((len(_CATEGORY_NAMES), counts.shape[1]))
     batch = (max(16, min(256, 160_000_000 // dec.N)) if batch_genes is None
              else max(1, int(batch_genes)))
     counts = sp.csr_matrix(counts, dtype=np.int64, copy=True)
@@ -276,10 +288,12 @@ def find_count_svgs(
         local_counts = counts[indices]
         for pool in pools:
             rarefied = _rarefy(local_counts[pool], depth[indices[pool]], rng)
-            _test_pool(rarefied, windows, pool, correction, batch, pvalues, dec.device)
+            _test_pool(rarefied, windows, pool, correction, batch, log_pvalues, dec.device)
+    # Convert for the public p/q output after ranking the spatial families.
+    pvalues = np.exp(np.maximum(log_pvalues, np.log(np.finfo(float).tiny)))
     p = pvalues.min(axis=0)
     q = bh_fdr(p)
-    category = np.where(q < 0.05, _CATEGORY_NAMES[pvalues.argmin(axis=0)], "non_svg")
+    category = np.where(q < 0.05, _CATEGORY_NAMES[log_pvalues.argmin(axis=0)], "non_svg")
     scores = -np.log10(np.clip(p, 1e-300, 1))
     table = pd.DataFrame({"gene": gene_names, "score": scores, "p_val": p, "q_val": q,
                           "p_global": pvalues[0], "p_focal": pvalues[2],

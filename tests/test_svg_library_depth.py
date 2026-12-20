@@ -54,7 +54,10 @@ def _has_cuda():
 def test_svg_depth_gradient_preserves_planted_signal(device, samples, angle):
     ad = pytest.importorskip("anndata")
     X, coords, sample_ids = _counts_with_depth_and_spikes(samples)
-    counts = X if samples == 1 else sp.csr_matrix(X)
+    if samples == 2:
+        order = np.arange(len(X)).reshape(samples, -1).T.ravel()
+        X, coords, sample_ids = X[order], coords[order], sample_ids[order]
+    counts = X if samples == 1 else sp.csr_matrix(X, dtype=np.float32)
     study = ad.AnnData(counts)
     phi = np.deg2rad(angle)
     rotation = np.array([[np.cos(phi), -np.sin(phi)], [np.sin(phi), np.cos(phi)]])
