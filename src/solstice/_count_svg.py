@@ -37,13 +37,13 @@ def _focal_windows(coords: np.ndarray, spacing: float, tree: cKDTree) -> list[sp
     return scales
 
 
-def _projection_directions(coords: np.ndarray, tree: cKDTree) -> list[np.ndarray]:
-    """Use physical neighborhood directions as well as coordinate directions."""
-    directions = list(np.eye(coords.shape[1]))
+def _projection_directions(coords: np.ndarray, tree: cKDTree) -> np.ndarray:
+    """Derive projections from the capture geometry independently of registration."""
+    coordinate_axes = np.eye(coords.shape[1])
     distance, neighbors = tree.query(coords, k=2)
     valid = distance[:, 1] > 0
     if not valid.any():
-        return directions
+        return coordinate_axes
     edges = (coords[neighbors[valid, 1]] - coords[valid]) / distance[valid, 1, None]
     if coords.shape[1] == 2:
         # Fourfold and sixfold bond orientation describe square and hexagonal
@@ -53,18 +53,12 @@ def _projection_directions(coords: np.ndarray, tree: cKDTree) -> list[np.ndarray
         order = np.array([np.mean(z**power) for power in harmonics])
         best = int(np.argmax(np.abs(order)))
         if abs(order[best]) <= np.finfo(float).eps:
-            return directions
+            return coordinate_axes
         symmetry = harmonics[best]
         angles = np.angle(order[best]) / symmetry + (2 * np.pi / symmetry) * np.arange(symmetry // 2)
-        physical = np.column_stack((np.cos(angles), np.sin(angles)))
-    else:
-        _, physical = np.linalg.eigh(edges.T @ edges)
-        physical = physical.T
-    tolerance = 16 * np.finfo(float).eps
-    for direction in physical:
-        if np.max(np.abs(np.asarray(directions) @ direction)) < 1 - tolerance:
-            directions.append(direction)
-    return directions
+        return np.column_stack((np.cos(angles), np.sin(angles)))
+    _, physical = np.linalg.eigh(edges.T @ edges)
+    return physical.T
 
 
 def _spatial_windows(coords: np.ndarray, spacing: float):
