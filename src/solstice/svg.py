@@ -922,20 +922,14 @@ def find_svgs(
 
                 if not refining:
                     Q = np.sum(BR ** 2, axis=0)
+                    pg = np.ones(gb, dtype=np.float64)
                     if ok_by_s is None:
-                        pg = np.array([
-                            satterthwaite_chi2_pvalue(Q[j], meta["tr1"], meta["tr2"] * (1.0 + 1.0 / float(2 * n_half)) + 0.5 * kappa4[j] * meta["sum_Aii2"])
-                            if valid_col[j] else 1.0
-                            for j in range(gb)
-                        ])
+                        tr2_g = meta["tr2"] * (1.0 + 1.0 / float(2 * n_half)) + 0.5 * kappa4 * meta["sum_Aii2"]
+                        pg[valid_col] = satterthwaite_chi2_pvalue(Q[valid_col], meta["tr1"], tr2_g[valid_col])
                     else:
                         tr1_g = meta["tr1_by_s"] @ ok_by_s
                         tr2_g = (meta["tr2_by_s"] * (1.0 + 1.0 / float(2 * n_half))) @ ok_by_s + 0.5 * (meta["sum_Aii2_by_s"] @ kappa4_by_s)
-                        pg = np.array([
-                            satterthwaite_chi2_pvalue(Q[j], float(tr1_g[j]), float(tr2_g[j]))
-                            if valid_col[j] else 1.0
-                            for j in range(gb)
-                        ])
+                        pg[valid_col] = satterthwaite_chi2_pvalue(Q[valid_col], tr1_g[valid_col], tr2_g[valid_col])
 
                 if meta["L_top"] >= 16.0:
                     if refining:

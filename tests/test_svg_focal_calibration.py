@@ -208,3 +208,28 @@ def test_welch_power_matches_squared_complex_magnitudes(monkeypatch):
                                    atol=32 * eps * np.max(np.abs(reference)))
     expected = sum(np.sum(np.abs(batch) ** 2, axis=0) for batch in batches) / len(grid._welch_tiles)
     np.testing.assert_allclose(actual, expected, rtol=4e-15)
+
+
+def test_satterthwaite_array_preserves_scalar_tails_and_guards():
+    from scipy.stats import chi2
+    from solstice.canonical import satterthwaite_chi2_pvalue
+
+    rng = np.random.default_rng(413)
+    q = 10.0 ** rng.uniform(-12, 12, size=(71, 1))
+    mean = 10.0 ** rng.uniform(-6, 6, size=(1, 83))
+    variance = 10.0 ** rng.uniform(-12, 12, size=(71, 83))
+    q[:4, 0] = [-1.0, 0.0, np.nan, np.inf]
+    mean[0, :5] = [0.0, 1e-15, np.nextafter(1e-15, np.inf), -1.0, np.nan]
+    variance[4, :4] = [0.0, 1e-15, -1.0, np.nan]
+    qq, mm, vv = np.broadcast_arrays(q, mean, variance)
+    expected = np.empty(qq.shape)
+    for index in np.ndindex(qq.shape):
+        value, m, v = map(float, (qq[index], mm[index], vv[index]))
+        if m <= 1e-15 or v <= 1e-15:
+            expected[index] = 1.0
+        else:
+            expected[index] = chi2.sf(max(value, 0.0) / max(v / m, 1e-15),
+                                      df=max(m ** 2 / v, 1e-3))
+    actual = satterthwaite_chi2_pvalue(q, mean, variance)
+    np.testing.assert_array_equal(actual, expected)
+    assert isinstance(satterthwaite_chi2_pvalue(3.0, 2.0, 1.0), float)

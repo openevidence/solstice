@@ -409,13 +409,27 @@ def bh_fdr(pvals: np.ndarray) -> np.ndarray:
     return out
 
 
-def satterthwaite_chi2_pvalue(Q: float, tr1: float, tr2_eff: float) -> float:
+def satterthwaite_chi2_pvalue(
+    Q: float | np.ndarray, tr1: float | np.ndarray, tr2_eff: float | np.ndarray,
+) -> float | np.ndarray:
     """Satterthwaite-Welch generalized chi^2 tail probability (Var = 2 * tr2_eff)."""
-    if tr1 <= 1e-15 or tr2_eff <= 1e-15:
-        return 1.0
-    a = tr2_eff / tr1
-    df = (tr1 ** 2) / tr2_eff
-    return float(chi2.sf(max(Q, 0.0) / max(a, 1e-15), df=max(df, 1e-3)))
+    if np.ndim(Q) == np.ndim(tr1) == np.ndim(tr2_eff) == 0:
+        if tr1 <= 1e-15 or tr2_eff <= 1e-15:
+            return 1.0
+        a = tr2_eff / tr1
+        df = (tr1 ** 2) / tr2_eff
+        return float(chi2.sf(max(Q, 0.0) / max(a, 1e-15), df=max(df, 1e-3)))
+    q, mean, variance = np.broadcast_arrays(
+        np.asarray(Q, dtype=np.float64), np.asarray(tr1, dtype=np.float64),
+        np.asarray(tr2_eff, dtype=np.float64),
+    )
+    result = np.ones(q.shape, dtype=np.float64)
+    valid = ~((mean <= 1e-15) | (variance <= 1e-15))
+    a = variance[valid] / mean[valid]
+    df = (mean[valid] ** 2) / variance[valid]
+    result[valid] = chi2.sf(np.maximum(q[valid], 0.0) / np.maximum(a, 1e-15),
+                            df=np.maximum(df, 1e-3))
+    return result
 
 
 def gkf_exact_metric_pvalue(
