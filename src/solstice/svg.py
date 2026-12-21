@@ -714,6 +714,56 @@ def find_svgs(
     exposure_rms_log = 0.0
     p_glob_min, p_gkf_min, p_whit_arr, pvals, qvals = _score_genes(lib_raw, np.ones(G, dtype=bool))
 
+    # Leave-SVGs-out exposure refinement (single pass; median-p seed when Pass 1 calls > half the genes).
+    # Reuses the existing qvals < 0.05 calling threshold with exact raw-count sums and zero smoothing kernels:
+    # - Pure nulls (0 calls on Pass 1) return Pass 1 verbatim with exposure_mode='raw'.
+    # - When Pass 1 leaves >= half of genes at q >= 0.05, re-score once on those null-consistent genes.
+    # - When Pass 1 calls > half of genes (e.g. severe unbalanced recoil shifting lib_raw), seed from the
+    #   least-significant half by Pass-1 p-value (tie-safe), update null_mask = (q >= 0.05), and only commit
+    #   if >= half of all genes remain null-consistent and every sample retains >= 50% positive library coverage.
+    #   As in median-of-ratios / TMM normalization, this assumes fewer than half of genes share one identical
+    #   co-directional shift (non-identifiable from raw counts alone).
+    if use_count_model and lib_raw is not None and int(np.sum(qvals < 0.05)) > 0:
+        def _sum_cols(mask_col: np.ndarray) -> np.ndarray:
+            return np.maximum(np.asarray(X @ mask_col.astype(np.float64), dtype=np.float64).ravel(), 0.0)
+
+        def _has_sample_coverage(lib_vec: np.ndarray) -> bool:
+            return all(
+                int(np.sum(lib_vec[ix] > 0.0)) >= max(2, int(0.5 * len(ix)))
+                for ix in dec.sample_indices
+                if len(ix) >= 2
+            )
+
+        null_mask = qvals >= 0.05
+        n_null = int(np.sum(null_mask))
+        used_median_seed = False
+        if n_null < max(2, G // 2):
+            p_med = float(np.median(pvals))
+            null_seed = pvals >= p_med
+            if int(np.sum(null_seed)) >= max(2, G // 2) and (not np.all(null_seed)):
+                lib_seed = _sum_cols(null_seed)
+                if _has_sample_coverage(lib_seed):
+                    pg_s, pk_s, pw_s, pv_s, qv_s = _score_genes(lib_seed, null_seed)
+                    null_mask = qv_s >= 0.05
+                    n_null = int(np.sum(null_mask))
+                    used_median_seed = True
+        if (not np.all(null_mask)) and (n_null >= max(2, G // 2)):
+            lib_null = _sum_cols(null_mask)
+            if _has_sample_coverage(lib_null):
+                both_pos = (lib_null > 0.0) & (lib_raw > 0.0)
+                if np.any(both_pos):
+                    log_shift = np.log(
+                        (lib_null[both_pos] / max(float(np.mean(lib_null[both_pos])), 1e-12))
+                        / (lib_raw[both_pos] / max(float(np.mean(lib_raw[both_pos])), 1e-12))
+                    )
+                    exposure_max_log = float(np.max(np.abs(log_shift)))
+                    exposure_rms_log = float(np.sqrt(np.mean(log_shift ** 2)))
+                exposure_mode = "null_genes"
+                if used_median_seed and np.array_equal(null_mask, null_seed):
+                    p_glob_min, p_gkf_min, p_whit_arr, pvals, qvals = pg_s, pk_s, pw_s, pv_s, qv_s
+                else:
+                    p_glob_min, p_gkf_min, p_whit_arr, pvals, qvals = _score_genes(lib_null, null_mask)
+
     scores = -np.log10(np.clip(pvals, 1e-300, 1.0))
 
     cats = np.full(G, "non_svg", dtype=object)
