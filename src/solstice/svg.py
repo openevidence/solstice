@@ -368,7 +368,8 @@ def find_svgs(
                     Xs = Xb[idx_s]
                     x_sum = np.sum(Xs, axis=0)
                     x_sd = np.std(Xs, axis=0)
-                    act = fin_col & (x_sum > 0.0) & (x_sd > 1e-8)
+                    x_nnz = np.count_nonzero(Xs, axis=0)
+                    act = fin_col & (x_sum > 0.0) & (x_sd > 1e-8) & (x_nnz >= 2)
                     act_idx = np.flatnonzero(act)
                     if len(act_idx) == 0:
                         continue
@@ -527,7 +528,8 @@ def find_svgs(
 
                 if dec.n_samples <= 1:
                     sd = np.std(Rb, axis=0)
-                    valid_col = np.all(np.isfinite(Rb), axis=0) & (sd > 1e-8)
+                    nnz_col = np.count_nonzero(Xb, axis=0)
+                    valid_col = np.all(np.isfinite(Rb), axis=0) & (sd > 1e-8) & (nnz_col >= 2)
                     Rb = np.where(valid_col[None, :], Rb / np.maximum(sd[None, :], 1e-8), 0.0)
                     kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
                     ok_by_s = kappa4_by_s = None
@@ -549,7 +551,8 @@ def find_svgs(
                     for s_i, idx_s in enumerate(dec.sample_indices):
                         Rs = Rb[idx_s] - Rb[idx_s].mean(axis=0, keepdims=True)
                         sd_s = np.std(Rs, axis=0, keepdims=True)
-                        ok_s = fin_col & (sd_s.ravel() > 1e-8)
+                        nnz_s = np.count_nonzero(Xb[idx_s], axis=0)
+                        ok_s = fin_col & (sd_s.ravel() > 1e-8) & (nnz_s >= 2)
                         ok_by_s[s_i] = ok_s.astype(np.float64)
                         Rs_n = np.where(ok_s[None, :], Rs / np.maximum(sd_s, 1e-8), 0.0)
                         Rb[idx_s] = Rs_n
