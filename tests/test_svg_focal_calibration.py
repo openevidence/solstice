@@ -101,6 +101,30 @@ def test_focal_routes_confirm_the_competitor_after_an_optimistic_lead():
     np.testing.assert_array_equal(np.minimum(detection, intensity), [0.03, 0.04, 0.07])
 
 
+@pytest.mark.parametrize("batched", [False, True])
+def test_focal_confirmation_preserves_nonmaximal_candidates(batched):
+    from types import SimpleNamespace
+    from solstice.canonical import gkf_exact_metric_pvalue
+
+    # Correcting the first proposal can move the maximum to its neighbor.
+    optimistic = np.array([8.0, 7.9, 1.0, 7.5, 0.5])
+    verified = np.array([1.0, 7.8, 1.0, 7.4, 0.5])
+    edges = np.array([[0, 1], [1, 2], [2, 3], [3, 4]])
+    top, area, boundary = 100.0, 1.0, 4.0
+    expected = gkf_exact_metric_pvalue(7.8, top, area, boundary, two_sided=False)
+    initial = gkf_exact_metric_pvalue(8.0, top, area, boundary, two_sided=False)
+    for order in (np.arange(5), np.array([3, 2, 4, 0, 1])):
+        dec = SimpleNamespace(edges=np.argsort(order)[edges], ndim=2, area=area, perim=boundary,
+                              N=len(order), device="cuda" if batched else "cpu",
+                              _direct_resolvent_available=lambda: False)
+        p = np.array([initial])
+        svg._confirm_focal_scan(
+            dec, optimistic[order, None], p, np.ones(1), top, False, 0.5 * svg._SENTINEL,
+            lambda centers, genes: verified[order[centers]],
+        )
+        np.testing.assert_array_equal(p, [expected])
+
+
 def test_focal_permutation_floor_uses_exact_count_ties_only():
     counts = np.array([[0.0, 0.0], [1.0, 1.0], [1.0, 1.0 + 1e-7]])
     p = np.full(2, 1e-8)

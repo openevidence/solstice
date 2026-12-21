@@ -265,12 +265,9 @@ def _intensity_row_norms(
         row_norms[block] = np.sqrt(np.einsum("ij,ij->j", rows, rows))
 
 
-def _peak_order(z: np.ndarray, first: int, edges: np.ndarray) -> np.ndarray:
-    """Return all remaining local maxima in descending score order."""
-    u, v = edges.T
+def _focal_candidate_order(z: np.ndarray, first: int) -> np.ndarray:
+    """Order every remaining positive score by its optimistic upper bound."""
     keep = z > 0.0
-    keep[u[z[u] < z[v]]] = False
-    keep[v[z[v] < z[u]]] = False
     keep[first] = False
     peaks = np.flatnonzero(keep)
     return peaks[np.argsort(-z[peaks], kind="stable")]
@@ -286,7 +283,7 @@ def _confirm_focal_scan(
     clipped_ceiling: float,
     confirm,
 ) -> None:
-    """Confirm competing local maxima until the fast score bounds the remainder."""
+    """Confirm candidates until optimistic scores bound all remaining points."""
     ceiling = np.minimum(competitor, clipped_ceiling)
     genes = np.flatnonzero(pvalues < ceiling)
     if genes.size == 0:
@@ -311,7 +308,7 @@ def _confirm_focal_scan(
         per_gene = max(1, width // max(changed.size, 1))
         for gene in changed:
             if gene not in remaining:
-                remaining[gene] = iter(_peak_order(scores[:, gene], first_peaks[gene], dec.edges))
+                remaining[gene] = iter(_focal_candidate_order(scores[:, gene], first_peaks[gene]))
             for _ in range(per_gene):
                 next_peak = next(remaining[gene], None)
                 if next_peak is None:
