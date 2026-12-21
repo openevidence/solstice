@@ -186,8 +186,10 @@ def test_welch_power_matches_squared_complex_magnitudes(monkeypatch):
     assert grid.use_welch and len(grid._welch_tiles) > 1
     original_fft = geometry.rfftn
     batches = []
+    fields = []
 
     def record_fft(*args, **kwargs):
+        fields.extend(args[0].copy())
         value = original_fft(*args, **kwargs)
         batches.append(value)
         return value
@@ -195,5 +197,14 @@ def test_welch_power_matches_squared_complex_magnitudes(monkeypatch):
     monkeypatch.setattr(geometry, "rfftn", record_fft)
     values = np.random.default_rng(16).standard_normal(len(coords))
     actual = grid.power_spectrum_1d(values)
+    # Independent corner-by-corner deposition retains the former summation
+    # order; the single-pass mesh must differ only by floating-point rounding.
+    for field, (ids, indices, weights) in zip(fields, grid._welch_tiles):
+        reference = np.zeros(field.size)
+        for index, weight in zip(indices.reshape(len(weights), -1), weights):
+            reference += np.bincount(index, weights=values[ids] * weight, minlength=field.size)
+        eps = np.finfo(float).eps
+        np.testing.assert_allclose(field.ravel(), reference, rtol=32 * eps,
+                                   atol=32 * eps * np.max(np.abs(reference)))
     expected = sum(np.sum(np.abs(batch) ** 2, axis=0) for batch in batches) / len(grid._welch_tiles)
     np.testing.assert_allclose(actual, expected, rtol=4e-15)

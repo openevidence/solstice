@@ -1113,7 +1113,9 @@ class NyquistGrid:
                         ((fx0 if ox else 1.0 - fx0) * (fy0 if oy else 1.0 - fy0) * hw)
                         for ox in (0, 1) for oy in (0, 1)
                     ]
-                    self._welch_tiles.append((c_ids, c_idx, c_w))
+                    # Deposit all corners in one pass instead of allocating
+                    # and summing a full temporary grid for each corner.
+                    self._welch_tiles.append((c_ids, np.concatenate(c_idx), np.asarray(c_w)))
             else:
                 # 3D Welch fallback: scale dx smoothly if 3D volume is huge
                 self.use_welch = False
@@ -1179,11 +1181,10 @@ class NyquistGrid:
         for t0 in range(0, n_t, chunk):
             sub = self._welch_tiles[t0 : t0 + chunk]
             m_t = len(sub)
-            stack = np.zeros((m_t, g_size), dtype=np.float64)
+            stack = np.empty((m_t, g_size), dtype=np.float64)
             for ti, (c_ids, c_idx, c_w) in enumerate(sub):
-                fc = f[c_ids]
-                for idx, w in zip(c_idx, c_w):
-                    stack[ti] += np.bincount(idx, weights=fc * w, minlength=g_size)
+                weighted = (f[c_ids][None, :] * c_w).ravel()
+                stack[ti] = np.bincount(c_idx, weights=weighted, minlength=g_size)
             F_hat = rfftn(stack.reshape((m_t,) + self.shape), axes=axes_fft)
             # Reduce squared real and imaginary parts over the tiles without
             # materializing a power array for the whole FFT batch.
