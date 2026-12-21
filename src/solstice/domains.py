@@ -1144,7 +1144,12 @@ class DomainModel:
             X_csr=X_csr,
         )
 
-        if n_phi > 0:
+        # Under the unclipped linear Multinomial Pearson count model, E[Z_A | L_i] = 0 (up to O(1/N) plug-in
+        # share estimation), whereas nonlinear maps (KME Fourier features and row-wise soft-sphere contraction)
+        # turn depth-dependent Poisson skewness and discreteness (O(L_i^{-1/2})) into non-zero conditional means
+        # that trigger false splits at large N. Non-count inputs retain RFF + soft-sphere for heavy-tailed nulls.
+        is_count_input = isinstance(X, _PoissonPearsonMatrix)
+        if (not is_count_input) and n_phi > 0:
             g0Z_B = dec_B.G0 @ Z_B
             lag1_B = float(np.sum(Z_B * g0Z_B) / max(np.sum(Z_B ** 2), 1e-12))
             kme_w_B = float(max(0.0, 1.0 - lag1_B) ** 2)
@@ -1175,8 +1180,10 @@ class DomainModel:
         if (not np.isfinite(var_A)) or var_A <= 1e-12 * max(n_A, 1) * max(d_cv, 1):
             return 0.0, 1.0
 
-        # Smooth row-wise soft-sphere bounding preserves exact row exchangeability while preventing heavy-tail CLT breakdown
-        Y_A = _soft_sphere_center_by_sample(Y_raw, sample_slices_A)
+        # Both Y_raw and P_raw are centered per sample above/below (preserving exact permutation mean 0).
+        # Smooth row-wise soft-sphere bounding protects continuous heavy-tailed nulls while keeping unclipped
+        # linear count residuals unbiased across heterogeneous sequencing depth.
+        Y_A = Y_raw if is_count_input else _soft_sphere_center_by_sample(Y_raw, sample_slices_A)
         CY_list = []
         for ix_sa in sample_slices_A:
             if len(ix_sa) >= 2:
@@ -1204,7 +1211,7 @@ class DomainModel:
                     if len(ix_sa) > 0:
                         P_raw[ix_sa] -= P_raw[ix_sa].mean(axis=0, keepdims=True)
 
-            P_A = _soft_sphere_center_by_sample(P_raw, sample_slices_A)
+            P_A = P_raw if is_count_input else _soft_sphere_center_by_sample(P_raw, sample_slices_A)
             # Exact finite-sample permutation mean (0) & variance tr((Y^T Y)(P^T P)) / (n_s - 1) per sample
             T_stat = float(np.sum(Y_A * P_A))
             V_pi = 0.0
