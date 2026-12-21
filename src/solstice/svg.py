@@ -15,6 +15,7 @@ v0.7.0 Universal Production Architecture:
      rank-inverse-normal transform, and scale-streamed N-adaptive gene batching.
 """
 from __future__ import annotations
+from collections import OrderedDict
 from dataclasses import dataclass
 import numpy as np
 import pandas as pd
@@ -33,6 +34,11 @@ from .canonical import (
     satterthwaite_chi2_pvalue,
 )
 from .geometry import SpatialComplex, NyquistGrid
+
+
+_SENTINEL = 0.95
+_SVG_FDR = 0.05
+_FOCAL_RHS_BYTES = 16 * 1024 ** 2
 
 
 @dataclass
@@ -156,6 +162,28 @@ def _sidak_from_min_p(p1: float, n_modes: int) -> float:
     return float(np.clip(pc, 1e-300, 1.0 - 1e-4))
 
 
+def _impulse_width(dec: SpatialComplex) -> int:
+    return max(1, _FOCAL_RHS_BYTES // (dec.N * np.dtype(np.float64).itemsize))
+
+
+def _impulse_blocks(dec: SpatialComplex, centers: np.ndarray):
+    """Bound each sparse solve's dense right-hand-side buffer."""
+    width = _impulse_width(dec)
+    for start in range(0, centers.size, width):
+        block = centers[start:start + width]
+        impulses = np.zeros((dec.N, block.size), dtype=np.float64)
+        impulses[block, np.arange(block.size)] = 1.0
+        yield start, block, impulses
+
+
+def _bennett_h_over_u2(u: float) -> float:
+    # The alternating series starts at 1/2 - u/6 + u²/12. At sqrt(eps)
+    # the omitted term is below floating-point precision.
+    if u < np.sqrt(np.finfo(float).eps):
+        return 0.5 - u / 6.0
+    return ((1.0 + u) * np.log1p(u) - u) / (u * u)
+
+
 def _confirmed_detection_peaks(
     dec: SpatialComplex,
     lam: float,
@@ -163,51 +191,177 @@ def _confirmed_detection_peaks(
     selected: np.ndarray,
     detection: np.ndarray,
     probability: np.ndarray,
+    cache: OrderedDict | None = None,
 ) -> np.ndarray:
     """Evaluate the leave-self-out Bennett statistic at the proposed peaks."""
-    centers, center_index = np.unique(peaks[selected], return_inverse=True)
-    impulses = np.zeros((dec.N, centers.size), dtype=np.float64)
-    impulses[centers, np.arange(centers.size)] = 1.0
-    columns = dec.solve_resolvent(dec.solve_resolvent(impulses, lam), lam)
-    del impulses
-    # Mass reversibility converts Green columns to rows, up to a row
-    # constant that cancels in the Bennett exponent.
-    mass = dec.M_diag / dec.M_diag.max()
-    columns *= mass[:, None]
-    np.maximum(columns, 0.0, out=columns)
-    columns[centers, np.arange(centers.size)] = 0.0
-
-    exponents = np.zeros(selected.size, dtype=np.float64)
+    centers, center_index = np.unique(peaks, return_inverse=True)
+    scores = np.zeros(selected.size, dtype=np.float64)
     probability = np.broadcast_to(probability, detection.shape)
-    for k, (gene, center) in enumerate(zip(selected, center_index)):
-        weights = columns[:, center]
-        q = probability[:, gene]
-        variance = float(np.dot(weights * weights, q * (1.0 - q)))
+    mass = dec.M_diag / dec.M_diag.max()
+    cache_capacity = _FOCAL_RHS_BYTES // mass.nbytes
+
+    def score(i: int, weights: np.ndarray) -> None:
+        squared = weights * weights
         upper = float(weights.max())
-        excess = float(np.dot(weights, detection[:, gene] - q))
-        if variance > 0.0 and upper > 0.0 and excess > 0.0:
-            u = upper * excess / variance
-            exponents[k] = (
-                0.5 * (excess * excess / variance) if u < 1e-5
-                else (variance / (upper * upper)) * ((1.0 + u) * np.log1p(u) - u)
-            )
-    return np.sqrt(2.0 * exponents)
+        for k in np.flatnonzero(center_index == i):
+            gene = selected[k]
+            q = probability[:, gene]
+            variance = float(np.dot(squared, q * (1.0 - q)))
+            excess = float(np.dot(weights, detection[:, gene] - q))
+            if variance > 0.0 and upper > 0.0 and excess > 0.0:
+                u = upper * excess / variance
+                scores[k] = (excess / np.sqrt(variance)) * np.sqrt(2.0 * _bennett_h_over_u2(u))
+
+    missing = []
+    for i, center in enumerate(centers):
+        key = (lam, int(center))
+        if cache is not None and key in cache:
+            cache.move_to_end(key)
+            score(i, cache[key])
+        else:
+            missing.append(i)
+
+    missing = np.asarray(missing, dtype=np.int64)
+    solve = dec._solve_cached_direct_resolvent if dec._direct_resolvent_available() else dec.solve_resolvent
+    for start, block, impulses in _impulse_blocks(dec, centers[missing]):
+        columns = solve(impulses, lam)
+        columns = solve(columns, lam)
+        # Mass reversibility converts Green columns to proportional rows.
+        # SpatialComplex builds -K with nonnegative off-diagonals even on
+        # obtuse simplices. Project away negative iterative roundoff.
+        columns *= mass[:, None]
+        np.maximum(columns, 0.0, out=columns)
+        columns[block, np.arange(block.size)] = 0.0
+        for offset, center in enumerate(block):
+            weights = columns[:, offset]
+            score(missing[start + offset], weights)
+            if cache is not None and cache_capacity:
+                while len(cache) >= cache_capacity:
+                    cache.popitem(last=False)
+                cache[(lam, int(center))] = weights.copy()
+    return scores
+
+
+def _intensity_row_norms(
+    dec: SpatialComplex,
+    lam: float,
+    next_lam: float | None,
+    centers: np.ndarray,
+    component_projector: tuple,
+    row_norms: np.ndarray,
+) -> None:
+    centers = np.unique(centers[row_norms[centers] < 0.0])
+    mass = dec.M_diag[:, None]
+    solve = dec._solve_cached_direct_resolvent if dec._direct_resolvent_available() else dec.solve_resolvent
+    for _, block, impulses in _impulse_blocks(dec, centers):
+        if next_lam is None:
+            impulses = _center_by_component(impulses, *component_projector)
+        impulses /= mass
+        rows = solve(impulses, lam)
+        if next_lam is not None:
+            rows -= solve(impulses, next_lam)
+        rows *= mass
+        # B is block diagonal across samples and annihilates sample constants.
+        row_norms[block] = np.sqrt(np.einsum("ij,ij->j", rows, rows))
+
+
+def _peak_order(z: np.ndarray, first: int, edges: np.ndarray) -> np.ndarray:
+    """Return all remaining local maxima in descending score order."""
+    u, v = edges.T
+    keep = z > 0.0
+    keep[u[z[u] < z[v]]] = False
+    keep[v[z[v] < z[u]]] = False
+    keep[first] = False
+    peaks = np.flatnonzero(keep)
+    return peaks[np.argsort(-z[peaks], kind="stable")]
+
+
+def _confirm_focal_scan(
+    dec: SpatialComplex,
+    scores: np.ndarray,
+    pvalues: np.ndarray,
+    competitor: np.ndarray,
+    l_top: float,
+    two_sided: bool,
+    clipped_ceiling: float,
+    confirm,
+) -> None:
+    """Confirm competing local maxima until the fast score bounds the remainder."""
+    ceiling = np.minimum(competitor, clipped_ceiling)
+    genes = np.flatnonzero(pvalues < ceiling)
+    if genes.size == 0:
+        return
+    first_peaks = np.argmax(scores, axis=0)
+    peaks = first_peaks[genes]
+    remaining = {}
+    best = ceiling.copy()
+    active = genes
+    width = _impulse_width(dec) if dec.device == "cuda" and not dec._direct_resolvent_available() else 1
+    while active.size:
+        proposed = scores[peaks, active]
+        verified = np.minimum(proposed, confirm(peaks, active))
+        p = gkf_exact_metric_pvalue(verified, l_top, dec.area, dec.perim,
+                                    ndim=dec.ndim, two_sided=two_sided)
+        np.fmin.at(best, active, p)
+
+        next_peaks, next_genes = [], []
+        changed = np.unique(active[verified != proposed])
+        # Batch promising competitors on the iterative CUDA path. A single
+        # solve can use the buffer that would otherwise hold separate RHSs.
+        per_gene = max(1, width // max(changed.size, 1))
+        for gene in changed:
+            if gene not in remaining:
+                remaining[gene] = iter(_peak_order(scores[:, gene], first_peaks[gene], dec.edges))
+            for _ in range(per_gene):
+                next_peak = next(remaining[gene], None)
+                if next_peak is None:
+                    break
+                optimistic = gkf_exact_metric_pvalue(
+                    scores[next_peak, gene], l_top, dec.area, dec.perim,
+                    ndim=dec.ndim, two_sided=two_sided,
+                )
+                if not (optimistic < best[gene]):
+                    remaining[gene] = iter(())
+                    break
+                next_genes.append(gene)
+                next_peaks.append(next_peak)
+        active = np.asarray(next_genes, dtype=np.int64)
+        peaks = np.asarray(next_peaks, dtype=np.int64)
+    pvalues[genes] = np.maximum(pvalues[genes], best[genes])
+
+
+def _confirm_focal_routes(
+    p_detection: np.ndarray, p_intensity: np.ndarray, confirm_detection, confirm_intensity,
+) -> None:
+    """Confirm the optimistic leader, then any competing route that can beat it."""
+    detection_first = p_detection <= p_intensity
+    confirm_detection(np.where(detection_first, 0.5 * _SENTINEL, 0.0))
+    confirm_intensity(np.where(detection_first, p_detection, 0.5 * _SENTINEL))
+    confirm_detection(np.where(detection_first, 0.0, p_intensity))
 
 
 def _bound_intensity_permutation_floor(
     pvalues: np.ndarray,
-    residuals: np.ndarray,
+    counts: np.ndarray | sp.spmatrix,
+    columns: np.ndarray,
     sample_indices: list[np.ndarray],
     valid: np.ndarray,
     floors: np.ndarray,
 ) -> None:
-    """Keep the focal intensity tail above its attainable conditional mass."""
+    """Use exact count multiplicities only at constant exposure within samples."""
     smallest = min(len(indices) for indices in sample_indices)
     for gene in np.flatnonzero(valid & (pvalues < 1.0 / smallest)):
         if floors[gene] < 0.0:
+            x = counts[:, columns[gene]]
+            x = x.toarray().ravel() if sp.issparse(x) else np.asarray(x).ravel()
+            # The raw count model also accepts numerically near-integer inputs.
+            # Its residuals use the supplied values, so only exact counts tie.
+            if not np.issubdtype(x.dtype, np.integer) and np.any(x != np.rint(x)):
+                floors[gene] = 0.0
+                continue
             log_floor = 0.0
             for indices in sample_indices:
-                _, multiplicities = np.unique(residuals[indices, gene], return_counts=True)
+                _, multiplicities = np.unique(x[indices], return_counts=True)
                 log_floor += float(gammaln(multiplicities + 1).sum() - gammaln(len(indices) + 1))
             floors[gene] = np.exp(log_floor)
         pvalues[gene] = max(pvalues[gene], floors[gene])
@@ -300,7 +454,7 @@ def find_svgs(
             L_top2 = max(((max(dir_e2, 1e-12) / 3.0) ** 1.5) / np.sqrt(max(dec.area, 1e-12)), 1.0)
         else:
             L_top2 = 0.5 * dir_e2
-        gkf_c2 = np.array([gkf_exact_metric_pvalue(u, L_top2, dec.area, dec.perim, ndim=ndim, two_sided=False) for u in u_grid])
+        gkf_c2 = gkf_exact_metric_pvalue(u_grid, L_top2, dec.area, dec.perim, ndim=ndim, two_sided=False)
         u_gkf2_90 = float(u_grid[np.argmin(np.abs(gkf_c2 - 0.10))])
         scale_cal2 = max(1.0, float(np.percentile(np.max(Zv2, axis=0), 90)) / max(u_gkf2_90, 1e-8))
         del gp1_2, gp2_2, Zv2
@@ -356,7 +510,7 @@ def find_svgs(
             L_top = max(((max(dir_e, 1e-12) / 3.0) ** 1.5) / np.sqrt(max(dec.area, 1e-12)), 1.0)
         else:
             L_top = 0.5 * dir_e
-        gkf_curve = np.array([gkf_exact_metric_pvalue(u, L_top, dec.area, dec.perim, ndim=ndim) for u in u_grid])
+        gkf_curve = gkf_exact_metric_pvalue(u_grid, L_top, dec.area, dec.perim, ndim=ndim)
         u_gkf_90 = float(u_grid[np.argmin(np.abs(gkf_curve - 0.10))])
         val_max = np.max(np.abs(Z_val), axis=0)
         scale_cal = float(np.percentile(val_max, 90)) / max(u_gkf_90, 1e-8)
@@ -369,6 +523,8 @@ def find_svgs(
             "tr2_by_s": tr2_by_s,
             "sum_Aii2_by_s": sum_Aii2_by_s,
             "sig_eff": sig_i * scale_cal,
+            "scale_cal": scale_cal,
+            "intensity_row_norms": np.full(N, -1.0),
             "L_top": L_top,
             "wii": wii,
             "one_m_w": one_m_w,
@@ -436,19 +592,37 @@ def find_svgs(
     X_csc = X.tocsc() if is_sp else None
     use_count_model = bool(_allow_count_model and state_basis is None and is_raw_integer_counts(X))
     lib_raw = np.maximum(row_s1, 0.0) if use_count_model else None
+    uniform_exposure = lib_raw is not None and all(
+        np.ptp(lib_raw[indices]) == 0.0 for indices in dec.sample_indices
+    )
+    count_data = X_csc if X_csc is not None else X
     use_lso_ben = (state_basis is None)
+    detection_rows = OrderedDict()
     use_sparse_rin = bool(is_sp and state_basis is None and dec.n_samples <= 1 and not use_count_model)
 
-    def _score_genes(lib_exp: np.ndarray | None, null_mask: np.ndarray | None):
-        P_all_cur = np.ones((n_comp, G), dtype=np.float64)
-        p_glob_cur = np.ones(G, dtype=np.float64)
-        p_gkf_cur = np.ones(G, dtype=np.float64)
-        p_whit_cur = np.ones(G, dtype=np.float64)
+    def _score_genes(
+        lib_exp: np.ndarray | None,
+        null_mask: np.ndarray | None,
+        selected: np.ndarray | None = None,
+        components: tuple[np.ndarray, ...] | None = None,
+    ):
+        refining = selected is not None
+        if components is None:
+            components = (
+                np.ones((n_comp, G), dtype=np.float64),
+                np.ones(G, dtype=np.float64),
+                np.ones(G, dtype=np.float64),
+                np.ones(G, dtype=np.float64),
+            )
+        P_all_cur, p_glob_cur, p_gkf_cur, p_whit_cur = components
 
-        for g0 in range(0, G, batch_genes):
-            g1 = min(G, g0 + batch_genes)
+        width = selected.size if refining else G
+        for g0 in range(0, width, batch_genes):
+            g1 = min(width, g0 + batch_genes)
+            columns = selected[g0:g1] if refining else np.arange(g0, g1)
+            block = columns if refining else slice(g0, g1)
             if is_sp and X_csc is not None:
-                X_blk = X_csc[:, g0:g1]
+                X_blk = X_csc[:, block]
                 if dec.n_samples <= 1:
                     nnz_col_b = _col_nnz_from_csc(X_blk)
                     nnz_by_s_b = None
@@ -461,8 +635,8 @@ def find_svgs(
             else:
                 nnz_col_b = None
                 nnz_by_s_b = None
-                Xb = np.asarray(X[:, g0:g1], dtype=np.float64)
-            gb = g1 - g0
+                Xb = np.asarray(X[:, block], dtype=np.float64)
+            gb = len(columns)
             Q0_depth = None
             if use_count_model and lib_exp is not None:
                 # Vectorized deterministic count model (zero RNG -> exact row-, column-, and seed-invariant residuals):
@@ -473,14 +647,14 @@ def find_svgs(
                 #    linear zero-mean Rb for Satterthwaite and Welch Whittle periodograms.
                 # 3) 64-bin equal-count depth-quantile monotone hurdle-Poisson Bernoulli profile-MLE Q0_depth with
                 #    unshrunken leave-gene-out exposure and exact full-N Newton mean matching for LSO-Bennett.
-                Rb = np.zeros((N, gb), dtype=np.float64)
+                Rb = None if refining else np.zeros((N, gb), dtype=np.float64)
                 R_int = np.zeros((N, gb), dtype=np.float64)
                 Q0_depth = np.zeros((N, gb), dtype=np.float64)
                 valid_col = np.zeros(gb, dtype=bool)
-                ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
-                kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
+                ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 and not refining else None
+                kappa4_by_s = np.zeros_like(ok_by_s) if ok_by_s is not None else None
                 fin_col = np.all(np.isfinite(Xb), axis=0)
-                in_null_b = null_mask[g0:g1] if null_mask is not None else np.ones(gb, dtype=bool)
+                in_null_b = null_mask[block] if null_mask is not None else np.ones(gb, dtype=bool)
 
                 for s_i, idx_s in enumerate(dec.sample_indices):
                     ns = len(idx_s)
@@ -525,7 +699,8 @@ def find_svgs(
                         ga = len(act_idx)
 
                     rj_std = rj / sd_r[None, :]
-                    Rb[np.ix_(idx_s, act_idx)] = rj_std
+                    if Rb is not None:
+                        Rb[np.ix_(idx_s, act_idx)] = rj_std
 
                     ra = np.arcsinh(rj_std)
                     ra -= np.mean(ra, axis=0, keepdims=True)
@@ -640,7 +815,7 @@ def find_svgs(
                         ok_by_s[s_i, act_idx] = 1.0
                         kappa4_by_s[s_i, act_idx] = np.maximum(0.0, np.mean(rj_std ** 4, axis=0) - 3.0)
 
-                if dec.n_samples <= 1:
+                if dec.n_samples <= 1 and Rb is not None:
                     kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
                 else:
                     kappa4 = None
@@ -662,7 +837,7 @@ def find_svgs(
                         if not valid_col[j]:
                             continue
                         if use_sparse_rin and X_csc is not None:
-                            R_int[:, j] = _sparse_rin_col(X_csc[:, g0 + j], N)
+                            R_int[:, j] = _sparse_rin_col(X_csc[:, columns[j]], N)
                         else:
                             rk = rankdata(Rb[:, j])
                             ri = norm.ppf((rk - 0.375) / (N + 0.25))
@@ -714,53 +889,63 @@ def find_svgs(
                 Ib = Db = V0_lso = phat = GI_curr = GV_curr = None
                 del Xb
 
-            GR_curr = dec.solve_resolvent(Rb, float(lams[0]))
+            if not refining:
+                GR_curr = dec.solve_resolvent(Rb, float(lams[0]))
             GRi_curr = dec.solve_resolvent(R_int, float(lams[0]))
             intensity_floors = np.full(gb, -1.0, dtype=np.float64)
+            if refining and use_count_model:
+                intensity_var = np.array([
+                    np.var(R_int[ix, :], axis=0, ddof=1) if ix.size > 1 else np.zeros(gb)
+                    for ix in dec.sample_indices
+                ])
 
             for m_i in range(len(lams)):
                 meta = band_meta[m_i]
                 lam = float(lams[m_i])
                 if m_i + 1 < len(lams):
                     lam_next = float(lams[m_i + 1])
-                    GR_next = dec.solve_resolvent(Rb, lam_next)
+                    if not refining:
+                        GR_next = dec.solve_resolvent(Rb, lam_next)
+                        BR = GR_curr - GR_next
+                        GR_curr = GR_next
                     GRi_next = dec.solve_resolvent(R_int, lam_next)
-                    BR = GR_curr - GR_next
                     Bi = GRi_curr - GRi_next
-                    GR_curr, GRi_curr = GR_next, GRi_next
+                    GRi_curr = GRi_next
                 else:
-                    BR = _center_by_component(GR_curr, n_cc, cc_labels, cc_inv)
+                    if not refining:
+                        BR = _center_by_component(GR_curr, n_cc, cc_labels, cc_inv)
                     Bi = _center_by_component(GRi_curr, n_cc, cc_labels, cc_inv)
 
-                Q = np.sum(BR ** 2, axis=0)
-                if ok_by_s is None:
-                    pg = np.array([
-                        satterthwaite_chi2_pvalue(Q[j], meta["tr1"], meta["tr2"] * (1.0 + 1.0 / float(2 * n_half)) + 0.5 * kappa4[j] * meta["sum_Aii2"])
-                        if valid_col[j] else 1.0
-                        for j in range(gb)
-                    ])
-                else:
-                    tr1_g = meta["tr1_by_s"] @ ok_by_s
-                    tr2_g = (meta["tr2_by_s"] * (1.0 + 1.0 / float(2 * n_half))) @ ok_by_s + 0.5 * (meta["sum_Aii2_by_s"] @ kappa4_by_s)
-                    pg = np.array([
-                        satterthwaite_chi2_pvalue(Q[j], float(tr1_g[j]), float(tr2_g[j]))
-                        if valid_col[j] else 1.0
-                        for j in range(gb)
-                    ])
+                if not refining:
+                    Q = np.sum(BR ** 2, axis=0)
+                    if ok_by_s is None:
+                        pg = np.array([
+                            satterthwaite_chi2_pvalue(Q[j], meta["tr1"], meta["tr2"] * (1.0 + 1.0 / float(2 * n_half)) + 0.5 * kappa4[j] * meta["sum_Aii2"])
+                            if valid_col[j] else 1.0
+                            for j in range(gb)
+                        ])
+                    else:
+                        tr1_g = meta["tr1_by_s"] @ ok_by_s
+                        tr2_g = (meta["tr2_by_s"] * (1.0 + 1.0 / float(2 * n_half))) @ ok_by_s + 0.5 * (meta["sum_Aii2_by_s"] @ kappa4_by_s)
+                        pg = np.array([
+                            satterthwaite_chi2_pvalue(Q[j], float(tr1_g[j]), float(tr2_g[j]))
+                            if valid_col[j] else 1.0
+                            for j in range(gb)
+                        ])
 
                 if meta["L_top"] >= 16.0:
-                    zmax_rin = np.max(np.abs(Bi) / meta["sig_eff"][:, None], axis=0)
-                    pk_rin = np.array([
-                        gkf_exact_metric_pvalue(zmax_rin[j], meta["L_top"], dec.area, dec.perim, ndim=ndim)
-                        if valid_col[j] else 1.0
-                        for j in range(gb)
-                    ])
-                    # Check the excursion approximation against a scan-wide
-                    # union bound using the same Gaussian marginal reference.
-                    pk_rin = np.maximum(pk_rin, np.minimum(1.0, 2.0 * N * norm.sf(zmax_rin)))
-                    _bound_intensity_permutation_floor(
-                        pk_rin, R_int, dec.sample_indices, valid_col, intensity_floors,
-                    )
+                    if refining:
+                        scores_intensity = np.abs(Bi) / meta["sig_eff"][:, None]
+                        zmax_rin = np.max(scores_intensity, axis=0)
+                    else:
+                        zmax_rin = np.max(np.abs(Bi) / meta["sig_eff"][:, None], axis=0)
+                    pk_rin = np.where(valid_col, gkf_exact_metric_pvalue(
+                        zmax_rin, meta["L_top"], dec.area, dec.perim, ndim=ndim,
+                    ), 1.0)
+                    if uniform_exposure:
+                        _bound_intensity_permutation_floor(
+                            pk_rin, count_data, columns, dec.sample_indices, valid_col, intensity_floors,
+                        )
                 else:
                     pk_rin = np.ones(gb, dtype=np.float64)
 
@@ -775,12 +960,15 @@ def find_svgs(
                             GV_curr = dec.solve_resolvent(V0_lso, lam_n)
                         t_ex = np.maximum((GI2 - wii * Db) / meta["one_m_w"][:, None], 0.0)
                         v_i = np.maximum(GV2, 0.0) * meta["sig_lso2"][:, None]
+                        del GV2
                     else:
                         if m_i + 1 < len(lams):
                             GI_curr = dec.solve_resolvent(Ib, float(lams[m_i + 1]))
                         c_lso = (GI2 - wii * Ib) / meta["one_m_w"][:, None]
                         t_ex = np.maximum(c_lso - phat, 0.0)
                         v_i = phat * (1.0 - phat) * meta["sig_lso2"][:, None]
+                        del c_lso
+                    del GI2
                     b_i = meta["b_i"][:, None]
                     ok = (v_i > 1e-18) & has_nbr
                     v_safe = np.where(ok, v_i, 1.0)
@@ -788,38 +976,64 @@ def find_svgs(
                     h_val = (1.0 + u_arg) * np.log1p(u_arg) - u_arg
                     z2_ben = np.where(u_arg < 1e-5, (t_ex * t_ex) / v_safe, (2.0 * v_safe / (b_i ** 2)) * h_val)
                     z_ben = np.sqrt(np.where(ok, np.maximum(z2_ben, 0.0), 0.0))
-                    zmax_ben = np.max(z_ben, axis=0) / meta["scale_cal2"]
-                    pk_ben = np.array([
-                        gkf_exact_metric_pvalue(zmax_ben[j], meta["L_top2"], dec.area, dec.perim, ndim=ndim, two_sided=False)
-                        if valid_col[j] else 1.0
-                        for j in range(gb)
-                    ])
-                    selected = np.flatnonzero(valid_col & (pk_ben < np.minimum(pk_rin, 0.475)))
-                    if selected.size:
+                    del t_ex, v_i, v_safe, u_arg, h_val, z2_ben
+                    z_ben /= meta["scale_cal2"]
+                    zmax_ben = np.max(z_ben, axis=0)
+                    pk_ben = np.where(valid_col, gkf_exact_metric_pvalue(
+                        zmax_ben, meta["L_top2"], dec.area, dec.perim, ndim=ndim, two_sided=False,
+                    ), 1.0)
+                    if refining:
                         detection_p = Q0_depth if Q0_depth is not None else phat
-                        z_confirmed = _confirmed_detection_peaks(
-                            dec, lam, np.argmax(z_ben, axis=0), selected,
-                            Ib, detection_p,
-                        )
-                        # The fast scan proposes the peak. Verification can
-                        # only reduce its evidence under the same excursion map.
-                        confirmed = np.array([
-                            gkf_exact_metric_pvalue(
-                                z / meta["scale_cal2"], meta["L_top2"], dec.area, dec.perim,
-                                ndim=ndim, two_sided=False,
+
+                        def confirm_detection(competitor):
+                            def score(peaks, genes):
+                                return (_confirmed_detection_peaks(
+                                    dec, lam, peaks, genes, Ib, detection_p, detection_rows,
+                                ) / meta["scale_cal2"])
+
+                            _confirm_focal_scan(
+                                dec, z_ben, pk_ben, competitor, meta["L_top2"],
+                                False, 0.5 * _SENTINEL, score,
                             )
-                            for z in z_confirmed
-                        ])
-                        pk_ben[selected] = np.maximum(pk_ben[selected], confirmed)
-                    pk = np.minimum(0.95, 2.0 * np.minimum(pk_rin, pk_ben))
+
+                        if use_count_model and meta["L_top"] >= 16.0:
+                            row_norms = meta["intensity_row_norms"]
+                            next_lam = float(lams[m_i + 1]) if m_i + 1 < len(lams) else None
+
+                            def confirm_intensity(competitor):
+                                def score(peaks, genes):
+                                    _intensity_row_norms(
+                                        dec, lam, next_lam, peaks, (n_cc, cc_labels, cc_inv), row_norms,
+                                    )
+                                    confirmed_sd = (
+                                        row_norms[peaks] * np.sqrt(intensity_var[dec.sample_codes[peaks], genes])
+                                        * meta["scale_cal"]
+                                    )
+                                    return np.abs(Bi[peaks, genes]) / np.maximum(meta["sig_eff"][peaks], confirmed_sd)
+
+                                _confirm_focal_scan(
+                                    dec, scores_intensity, pk_rin, competitor, meta["L_top"],
+                                    True, 0.5 * _SENTINEL, score,
+                                )
+
+                            _confirm_focal_routes(pk_ben, pk_rin, confirm_detection, confirm_intensity)
+                        else:
+                            confirm_detection(pk_rin)
+                    pk = np.minimum(_SENTINEL, 2.0 * np.minimum(pk_rin, pk_ben))
                 else:
-                    pk = np.minimum(0.95, pk_rin)
+                    pk = np.minimum(_SENTINEL, pk_rin)
 
-                P_all_cur[2 * m_i, g0:g1] = pg
-                P_all_cur[2 * m_i + 1, g0:g1] = pk
-                p_glob_cur[g0:g1] = np.minimum(p_glob_cur[g0:g1], pg)
-                p_gkf_cur[g0:g1] = np.minimum(p_gkf_cur[g0:g1], pk)
+                if refining:
+                    previous = P_all_cur[2 * m_i + 1, block]
+                    P_all_cur[2 * m_i + 1, block] = np.maximum(previous, pk)
+                else:
+                    P_all_cur[2 * m_i, block] = pg
+                    P_all_cur[2 * m_i + 1, block] = pk
+                    p_glob_cur[block] = np.minimum(p_glob_cur[block], pg)
+                    p_gkf_cur[block] = np.minimum(p_gkf_cur[block], pk)
 
+            if refining:
+                continue
             # Use linear zero-mean Rb for Whittle under the count model (prevents arcsinh skewness step ringing on depth blocks)
             R_whit = Rb if use_count_model else R_int
             for j in range(gb):
@@ -853,22 +1067,38 @@ def find_svgs(
                         ps_samp.append(float(acat_combine(np.array(p_modes))))
                 if ps_samp:
                     pw = ps_samp[0] if len(ps_samp) == 1 else float(acat_combine(np.array(ps_samp)))
-                    P_all_cur[-1, g0 + j] = pw
-                    p_whit_cur[g0 + j] = pw
+                    P_all_cur[-1, columns[j]] = pw
+                    p_whit_cur[columns[j]] = pw
 
-        pvals_cur = acat_combine(np.minimum(P_all_cur, 0.95), axis=0)
-        qvals_cur = bh_fdr(pvals_cur)
-        return p_glob_cur, p_gkf_cur, p_whit_cur, pvals_cur, qvals_cur
+        return components
 
     exposure_mode = "raw" if (use_count_model and lib_raw is not None) else "off"
     exposure_max_log = 0.0
     exposure_rms_log = 0.0
-    p_glob_min, p_gkf_min, p_whit_arr, pvals, qvals = _score_genes(lib_raw, np.ones(G, dtype=bool))
+    null_mask = np.ones(G, dtype=bool)
+    components = _score_genes(lib_raw, null_mask)
+    p_by_band, p_glob_min, p_gkf_min, p_whit_arr = components
+    pvals = acat_combine(np.minimum(p_by_band, _SENTINEL), axis=0)
+    qvals = bh_fdr(pvals)
+    if use_lso_ben and np.any(qvals < _SVG_FDR):
+        # Dropping all focal evidence gives an upper envelope on every
+        # corrected p-value. Only discoveries whose BH decision can change,
+        # or whose leading component is focal, need geometric confirmation.
+        no_focal = p_by_band.copy()
+        no_focal[1:-1:2] = _SENTINEL
+        upper = bh_fdr(acat_combine(np.minimum(no_focal, _SENTINEL), axis=0))
+        focal_leads = (p_gkf_min < p_glob_min) & (p_gkf_min <= p_whit_arr)
+        selected = np.flatnonzero((qvals < _SVG_FDR) & ((upper >= _SVG_FDR) | focal_leads))
+        if selected.size:
+            _score_genes(lib_raw, null_mask, selected, components)
+            p_gkf_min = np.min(p_by_band[1:-1:2], axis=0)
+            pvals = acat_combine(np.minimum(p_by_band, _SENTINEL), axis=0)
+            qvals = bh_fdr(pvals)
 
     scores = -np.log10(np.clip(pvals, 1e-300, 1.0))
 
     cats = np.full(G, "non_svg", dtype=object)
-    sig_mask = qvals < 0.05
+    sig_mask = qvals < _SVG_FDR
     pillar_names = ("domain_gradient", "focal_hotspot", "periodic_striated")
     for g in np.where(sig_mask)[0]:
         best_pillar = int(np.argmin([p_glob_min[g], p_gkf_min[g], p_whit_arr[g]]))

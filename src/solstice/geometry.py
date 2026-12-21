@@ -679,7 +679,7 @@ class SpatialComplex:
         self._amg_gpu_cache: dict[float, tuple] = {}
         self._gpu_cache: dict[float, tuple] = {}
         self._conley_cache: dict[tuple, np.ndarray] = {}
-        self.use_direct_cpu = (self.device == "cpu" and self.N <= (10_000 if self.ndim == 2 else 3_000))
+        self.use_direct_cpu = self.device == "cpu" and self._direct_resolvent_available()
 
     def build_stiffness(self, w_e: np.ndarray) -> sp.csr_matrix:
         if len(w_e) == 0:
@@ -921,6 +921,16 @@ class SpatialComplex:
             )
         return out
 
+    def _direct_resolvent_available(self) -> bool:
+        return self.N <= (10_000 if self.ndim == 2 else 3_000)
+
+    def _solve_cached_direct_resolvent(self, F: np.ndarray, lam: float) -> np.ndarray:
+        """Reuse the unweighted CPU factorization for matrix right-hand sides."""
+        if lam not in self._lu_cache:
+            A = (sp.diags(self.M_diag) + (lam ** 2) * self.K).tocsc()
+            self._lu_cache[lam] = spla.splu(A)
+        return self._lu_cache[lam].solve(self.M_diag[:, None] * F)
+
     def solve_resolvent(
         self,
         F: np.ndarray,
@@ -945,13 +955,10 @@ class SpatialComplex:
                 As_t, inv_ds_t, Ps_t, PTs_t, L_c, M_t = self._get_gpu_amg(key, w_override=w_override, kappa_R=kappa_R)
                 U = self._batch_amg_pcg_cuda(As_t, inv_ds_t, Ps_t, PTs_t, L_c, M_t, F2, tol=tol)
         else:
-            rhs = self.M_diag[:, None] * F2
             if w_override is None and kappa_R is None and self.use_direct_cpu:
-                if key not in self._lu_cache:
-                    A = (sp.diags(self.M_diag) + (key ** 2) * self.K).tocsc()
-                    self._lu_cache[key] = spla.splu(A)
-                U = self._lu_cache[key].solve(rhs)
+                U = self._solve_cached_direct_resolvent(F2, key)
             elif self.use_direct_cpu:
+                rhs = self.M_diag[:, None] * F2
                 K_mat = self.K if w_override is None else self.build_stiffness(w_override)
                 diag_M = self.M_diag if kappa_R is None else self.M_diag * (1.0 + kappa_R)
                 A = (sp.diags(diag_M) + (key ** 2) * K_mat).tocsc()
@@ -959,6 +966,7 @@ class SpatialComplex:
                 if U.ndim == 1:
                     U = U[:, None]
             else:
+                rhs = self.M_diag[:, None] * F2
                 As, inv_ds, levels, lu_c = self._get_amg_cpu(key, w_override=w_override, kappa_R=kappa_R)
                 U = self._batch_amg_pcg_cpu(As, inv_ds, levels, lu_c, rhs, tol=tol)
 
@@ -1177,5 +1185,8 @@ class NyquistGrid:
                 for idx, w in zip(c_idx, c_w):
                     stack[ti] += np.bincount(idx, weights=fc * w, minlength=g_size)
             F_hat = rfftn(stack.reshape((m_t,) + self.shape), axes=axes_fft)
-            acc += np.sum(np.abs(F_hat) ** 2, axis=0)
+            # Reduce squared real and imaginary parts over the tiles without
+            # materializing a power array for the whole FFT batch.
+            acc += np.einsum("t...,t...->...", F_hat.real, F_hat.real)
+            acc += np.einsum("t...,t...->...", F_hat.imag, F_hat.imag)
         return acc / float(n_t)

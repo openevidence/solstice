@@ -167,6 +167,7 @@ def eb_library_size(lib: np.ndarray) -> tuple[np.ndarray, float, float]:
     return w_L * L + (1.0 - w_L) * L_bar, float(w_L), L_bar
 
 
+from scipy.special import ndtr
 from scipy.stats import chi2, norm, qmc
 
 try:
@@ -418,29 +419,30 @@ def satterthwaite_chi2_pvalue(Q: float, tr1: float, tr2_eff: float) -> float:
 
 
 def gkf_exact_metric_pvalue(
-    z_max: float, L_top: float, measure: float, boundary_measure: float, ndim: int = 2, two_sided: bool = True
-) -> float:
+    z_max: float | np.ndarray, L_top: float, measure: float, boundary_measure: float,
+    ndim: int = 2, two_sided: bool = True,
+) -> float | np.ndarray:
     """Smooth Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probability in native 2D or 3D."""
-    u = abs(float(z_max))
-    L0 = 1.0
+    u = np.abs(np.asarray(z_max, dtype=np.float64))
+    tail = ndtr(-u)
+    envelope = np.exp(-0.5 * u * u)
     if ndim == 3:
         L3 = max(float(L_top), 1.0)
         scale = (L3 / max(measure, 1e-12)) ** (1.0 / 3.0)
         L2 = 0.5 * boundary_measure * (scale ** 2)
         L1 = 2.0 * (L3 ** (1.0 / 3.0))
         p1 = (
-            L0 * float(norm.sf(u))
-            + (L1 / (2.0 * np.pi)) * np.exp(-0.5 * u * u)
-            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * np.exp(-0.5 * u * u)
-            + (L3 / ((2.0 * np.pi) ** 2.0)) * max(u * u - 1.0, 0.0) * np.exp(-0.5 * u * u)
+            tail
+            + (L1 / (2.0 * np.pi)) * envelope
+            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * envelope
+            + (L3 / ((2.0 * np.pi) ** 2.0)) * np.maximum(u * u - 1.0, 0.0) * envelope
         )
     else:
         L2 = max(float(L_top), 1.0)
         L1 = 0.5 * boundary_measure * np.sqrt(L2 / max(measure, 1e-12))
         p1 = (
-            L0 * float(norm.sf(u))
-            + (L1 / (2.0 * np.pi)) * np.exp(-0.5 * u * u)
-            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * np.exp(-0.5 * u * u)
+            tail + (L1 / (2.0 * np.pi)) * envelope + (L2 / ((2.0 * np.pi) ** 1.5)) * u * envelope
         )
     p = 2.0 * p1 if two_sided else p1
-    return float(np.clip(p, 1e-300, 1.0 - 1e-4))
+    clipped = np.clip(p, 1e-300, 1.0 - 1e-4)
+    return float(clipped) if clipped.ndim == 0 else clipped
