@@ -667,6 +667,7 @@ def find_svgs(
                     act = fin_col & (x_sum > 0.0) & (x_sd > 1e-8) & (x_nnz >= 2)
                     act_idx = np.flatnonzero(act)
                     if len(act_idx) == 0:
+                        del Xs
                         continue
                     Xa = Xs[:, act_idx]
                     in_n_a = in_null_b[act_idx]
@@ -686,6 +687,7 @@ def find_svgs(
                     sd_r = np.std(rj, axis=0)
                     ok_a = sd_r > 1e-8
                     if not np.any(ok_a):
+                        del Xs, Xa, muj, v_base, diff, var_nb, rj
                         continue
                     if not np.all(ok_a):
                         act_idx = act_idx[ok_a]
@@ -805,12 +807,17 @@ def find_svgs(
                         cr_b = _solve_c_full(le_m, pc_b, cr_init, n_it=6)
                         q_cur = omp_b[None, :] * (-np.expm1(-np.clip(cr_b[None, :] * le_m, 0.0, 700.0)))
                         q0_mat[:, m_idx] = np.where(is_flat[None, :], po_m[None, :], q_cur)
+                        del le_m, Ib_m, le_ord, Ib_ord, q_cur
 
                     Q0_depth[np.ix_(idx_s, act_idx)] = np.clip(q0_mat, 0.0, 1.0)
                     valid_col[act_idx] = True
                     if ok_by_s is not None and kappa4_by_s is not None:
                         ok_by_s[s_i, act_idx] = 1.0
                         kappa4_by_s[s_i, act_idx] = np.maximum(0.0, np.mean(rj_std ** 4, axis=0) - 3.0)
+                    # The count-model workspace is no longer needed after the
+                    # residuals and detection probabilities have been stored.
+                    # Release it before the band solves and the next sample.
+                    del Xs, Xa, muj, v_base, diff, var_nb, rj, rj_std, ra, l_eff, Ib_a, q0_mat
 
                 if dec.n_samples <= 1 and Rb is not None:
                     kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
