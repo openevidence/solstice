@@ -344,6 +344,8 @@ def _bound_intensity_permutation_floor(
     sample_indices: list[np.ndarray],
     valid: np.ndarray,
     floors: np.ndarray,
+    *,
+    sample_active: np.ndarray | None = None,
 ) -> None:
     """Use exact supplied-value multiplicities at constant within-sample exposure."""
     smallest = min(len(indices) for indices in sample_indices)
@@ -354,7 +356,11 @@ def _bound_intensity_permutation_floor(
             # The count model accepts near integers but uses their supplied
             # values. Preserve those multiplicities without rounding ties.
             log_floor = 0.0
-            for indices in sample_indices:
+            for sample, indices in enumerate(sample_indices):
+                # Skipped count-model samples have a zero intensity field;
+                # rearranging their counts cannot create another statistic.
+                if sample_active is not None and not sample_active[sample, gene]:
+                    continue
                 _, multiplicities = np.unique(x[indices], return_counts=True)
                 log_floor += float(gammaln(multiplicities + 1).sum() - gammaln(len(indices) + 1))
             floors[gene] = np.exp(log_floor)
@@ -645,8 +651,8 @@ def find_svgs(
                 R_int = np.zeros((N, gb), dtype=np.float64)
                 Q0_depth = np.zeros((N, gb), dtype=np.float64)
                 valid_col = np.zeros(gb, dtype=bool)
-                ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 and not refining else None
-                kappa4_by_s = np.zeros_like(ok_by_s) if ok_by_s is not None else None
+                ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
+                kappa4_by_s = np.zeros_like(ok_by_s) if ok_by_s is not None and not refining else None
                 fin_col = np.all(np.isfinite(Xb), axis=0)
                 in_null_b = null_mask[block] if null_mask is not None else np.ones(gb, dtype=bool)
 
@@ -808,8 +814,9 @@ def find_svgs(
 
                     Q0_depth[np.ix_(idx_s, act_idx)] = np.clip(q0_mat, 0.0, 1.0)
                     valid_col[act_idx] = True
-                    if ok_by_s is not None and kappa4_by_s is not None:
+                    if ok_by_s is not None:
                         ok_by_s[s_i, act_idx] = 1.0
+                    if kappa4_by_s is not None:
                         kappa4_by_s[s_i, act_idx] = np.maximum(0.0, np.mean(rj_std ** 4, axis=0) - 3.0)
                     # The count-model workspace is no longer needed after the
                     # residuals and detection probabilities have been stored.
@@ -940,6 +947,7 @@ def find_svgs(
                     if uniform_exposure:
                         _bound_intensity_permutation_floor(
                             pk_rin, count_data, columns, dec.sample_indices, valid_col, intensity_floors,
+                            sample_active=ok_by_s,
                         )
                 else:
                     pk_rin = np.ones(gb, dtype=np.float64)

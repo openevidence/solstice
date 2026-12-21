@@ -39,6 +39,42 @@ def test_focal_intensity_respects_two_spot_permutation_floor(device):
         assert results.qvals[1] < 0.05
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_focal_multisample_inactive_sample_preserves_active_support(device):
+    from scipy import sparse
+
+    if device == "cuda":
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA unavailable")
+    rng = np.random.default_rng(72631)
+    left = np.indices((24, 32)).reshape(2, -1).T
+    right = np.indices((9, 11)).reshape(2, -1).T * 3 + [24, 0]
+    base = np.concatenate((left, right)) + rng.uniform(-0.15, 0.15, (len(left) + len(right), 2))
+    n = len(base)
+    coords = np.concatenate((base, base + [100, 0]))
+    samples = np.repeat(["a", "b"], n)
+    counts = np.zeros((2 * n, 3), dtype=np.int64)
+    counts[[len(left) + 8, len(left) + 11 + 8], 0] = 1
+    # This singleton sample is skipped by the existing count model, so its
+    # permutations all have the same zero intensity field and factor one.
+    counts[n + len(left) + 8, 0] = 1
+    inside = (base[:, 0] - 12) ** 2 + (base[:, 1] - 16) ** 2 <= 5 ** 2
+    counts[np.r_[inside, inside], 1] = 4
+    counts[:, 2] = 1000 - counts[:, :2].sum(axis=1)
+    floor = 1.0 / math.comb(n, 2)
+    fits = []
+    for shuffled in (False, True):
+        order = rng.permutation(2 * n) if shuffled else np.arange(2 * n)
+        observed = sparse.csr_matrix(counts[order]) if shuffled else counts[order]
+        dec = SpatialComplex(coords[order], samples=samples[order], device=device, seed=0)
+        result = find_svgs(dec, observed, seed=0)
+        assert result.table["p_focal_gkf"].iloc[0] >= floor
+        assert result.qvals[1] < 0.05
+        fits.append(result.table["p_focal_gkf"].to_numpy())
+    np.testing.assert_allclose(fits[0], fits[1], rtol=1e-8, atol=1e-12)
+
+
 @pytest.mark.parametrize("constant_probability", [False, True])
 def test_bennett_confirmation_uses_off_diagonal_resolvent_weights(constant_probability):
     coords = np.indices((7, 9)).reshape(2, -1).T.astype(float)
