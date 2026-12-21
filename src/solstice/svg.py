@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from scipy.special import gammaln
 from scipy.sparse.csgraph import connected_components
 from scipy.stats import gamma, norm, rankdata
 from .canonical import (
@@ -153,6 +154,63 @@ def _sidak_from_min_p(p1: float, n_modes: int) -> float:
     lam = float(n_modes) * float(np.clip(p1, 1e-300, 1.0))
     pc = float(-np.expm1(-lam)) if lam < 1e-2 else float(1.0 - np.exp(-min(lam, 700.0)))
     return float(np.clip(pc, 1e-300, 1.0 - 1e-4))
+
+
+def _confirmed_detection_peaks(
+    dec: SpatialComplex,
+    lam: float,
+    peaks: np.ndarray,
+    selected: np.ndarray,
+    detection: np.ndarray,
+    probability: np.ndarray,
+) -> np.ndarray:
+    """Evaluate the leave-self-out Bennett statistic at the proposed peaks."""
+    centers, center_index = np.unique(peaks[selected], return_inverse=True)
+    impulses = np.zeros((dec.N, centers.size), dtype=np.float64)
+    impulses[centers, np.arange(centers.size)] = 1.0
+    columns = dec.solve_resolvent(dec.solve_resolvent(impulses, lam), lam)
+    del impulses
+    # Mass reversibility converts Green columns to rows, up to a row
+    # constant that cancels in the Bennett exponent.
+    mass = dec.M_diag / dec.M_diag.max()
+    columns *= mass[:, None]
+    np.maximum(columns, 0.0, out=columns)
+    columns[centers, np.arange(centers.size)] = 0.0
+
+    exponents = np.zeros(selected.size, dtype=np.float64)
+    probability = np.broadcast_to(probability, detection.shape)
+    for k, (gene, center) in enumerate(zip(selected, center_index)):
+        weights = columns[:, center]
+        q = probability[:, gene]
+        variance = float(np.dot(weights * weights, q * (1.0 - q)))
+        upper = float(weights.max())
+        excess = float(np.dot(weights, detection[:, gene] - q))
+        if variance > 0.0 and upper > 0.0 and excess > 0.0:
+            u = upper * excess / variance
+            exponents[k] = (
+                0.5 * (excess * excess / variance) if u < 1e-5
+                else (variance / (upper * upper)) * ((1.0 + u) * np.log1p(u) - u)
+            )
+    return np.sqrt(2.0 * exponents)
+
+
+def _bound_intensity_permutation_floor(
+    pvalues: np.ndarray,
+    residuals: np.ndarray,
+    sample_indices: list[np.ndarray],
+    valid: np.ndarray,
+    floors: np.ndarray,
+) -> None:
+    """Keep the focal intensity tail above its attainable conditional mass."""
+    smallest = min(len(indices) for indices in sample_indices)
+    for gene in np.flatnonzero(valid & (pvalues < 1.0 / smallest)):
+        if floors[gene] < 0.0:
+            log_floor = 0.0
+            for indices in sample_indices:
+                _, multiplicities = np.unique(residuals[indices, gene], return_counts=True)
+                log_floor += float(gammaln(multiplicities + 1).sum() - gammaln(len(indices) + 1))
+            floors[gene] = np.exp(log_floor)
+        pvalues[gene] = max(pvalues[gene], floors[gene])
 
 
 def find_svgs(
@@ -658,6 +716,7 @@ def find_svgs(
 
             GR_curr = dec.solve_resolvent(Rb, float(lams[0]))
             GRi_curr = dec.solve_resolvent(R_int, float(lams[0]))
+            intensity_floors = np.full(gb, -1.0, dtype=np.float64)
 
             for m_i in range(len(lams)):
                 meta = band_meta[m_i]
@@ -696,6 +755,12 @@ def find_svgs(
                         if valid_col[j] else 1.0
                         for j in range(gb)
                     ])
+                    # Check the excursion approximation against a scan-wide
+                    # union bound using the same Gaussian marginal reference.
+                    pk_rin = np.maximum(pk_rin, np.minimum(1.0, 2.0 * N * norm.sf(zmax_rin)))
+                    _bound_intensity_permutation_floor(
+                        pk_rin, R_int, dec.sample_indices, valid_col, intensity_floors,
+                    )
                 else:
                     pk_rin = np.ones(gb, dtype=np.float64)
 
@@ -729,6 +794,23 @@ def find_svgs(
                         if valid_col[j] else 1.0
                         for j in range(gb)
                     ])
+                    selected = np.flatnonzero(valid_col & (pk_ben < np.minimum(pk_rin, 0.475)))
+                    if selected.size:
+                        detection_p = Q0_depth if Q0_depth is not None else phat
+                        z_confirmed = _confirmed_detection_peaks(
+                            dec, lam, np.argmax(z_ben, axis=0), selected,
+                            Ib, detection_p,
+                        )
+                        # The fast scan proposes the peak. Verification can
+                        # only reduce its evidence under the same excursion map.
+                        confirmed = np.array([
+                            gkf_exact_metric_pvalue(
+                                z / meta["scale_cal2"], meta["L_top2"], dec.area, dec.perim,
+                                ndim=ndim, two_sided=False,
+                            )
+                            for z in z_confirmed
+                        ])
+                        pk_ben[selected] = np.maximum(pk_ben[selected], confirmed)
                     pk = np.minimum(0.95, 2.0 * np.minimum(pk_rin, pk_ben))
                 else:
                     pk = np.minimum(0.95, pk_rin)
