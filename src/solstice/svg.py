@@ -98,6 +98,57 @@ def _sparse_rin_col(col_csc: sp.csc_matrix, N: int) -> np.ndarray:
     return (ri - float(np.mean(ri))) / max(float(np.std(ri)), 1.0)
 
 
+def _col_nnz_from_csc(
+    blk: sp.csc_matrix,
+    sample_codes: np.ndarray | None = None,
+    n_samples: int = 1,
+) -> np.ndarray:
+    """Count non-zero entries per column from a CSC slice (skips explicit zeros and duplicate coords)."""
+    if blk.nnz > 0 and not blk.has_canonical_format:
+        blk = blk.copy()
+        blk.sum_duplicates()
+    gb = blk.shape[1]
+    indptr = blk.indptr
+    data = blk.data
+    if sample_codes is None or n_samples <= 1:
+        out = np.empty(gb, dtype=np.int64)
+        for j in range(gb):
+            s0, s1 = int(indptr[j]), int(indptr[j + 1])
+            out[j] = 0 if s0 == s1 else int(np.count_nonzero(data[s0:s1]))
+        return out
+    indices = blk.indices
+    out = np.zeros((n_samples, gb), dtype=np.int64)
+    for j in range(gb):
+        s0, s1 = int(indptr[j]), int(indptr[j + 1])
+        if s0 == s1:
+            continue
+        for k0 in range(s0, s1, 4096):
+            k1 = min(s1, k0 + 4096)
+            d_k = data[k0:k1]
+            r_k = indices[k0:k1]
+            if np.any(d_k == 0):
+                r_k = r_k[d_k != 0]
+            if len(r_k) > 0:
+                out[:, j] += np.bincount(sample_codes[r_k], minlength=n_samples)
+    return out
+
+
+def _col_nnz_dense(arr: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
+    """Count non-zero entries per column in row chunks (<= 64 KB bool temp plus one row-chunk copy when indexed)."""
+    n_cols = arr.shape[1]
+    out = np.zeros(n_cols, dtype=np.int64)
+    rc = max(1, min(256, 65536 // max(n_cols, 1)))
+    if row_idx is None:
+        n_rows = arr.shape[0]
+        for i0 in range(0, n_rows, rc):
+            out += np.count_nonzero(arr[i0 : i0 + rc], axis=0)
+    else:
+        n_rows = len(row_idx)
+        for i0 in range(0, n_rows, rc):
+            out += np.count_nonzero(arr[row_idx[i0 : i0 + rc]], axis=0)
+    return out
+
+
 def _sidak_from_min_p(p1: float, n_modes: int) -> float:
     lam = float(n_modes) * float(np.clip(p1, 1e-300, 1.0))
     pc = float(-np.expm1(-lam)) if lam < 1e-2 else float(1.0 - np.exp(-min(lam, 700.0)))
@@ -338,7 +389,21 @@ def find_svgs(
 
         for g0 in range(0, G, batch_genes):
             g1 = min(G, g0 + batch_genes)
-            Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
+            if is_sp and X_csc is not None:
+                X_blk = X_csc[:, g0:g1]
+                if dec.n_samples <= 1:
+                    nnz_col_b = _col_nnz_from_csc(X_blk)
+                    nnz_by_s_b = None
+                else:
+                    nnz_col_b = None
+                    nnz_by_s_b = _col_nnz_from_csc(X_blk, dec.sample_codes, dec.n_samples)
+                Xb = X_blk.toarray()
+                del X_blk
+                Xb = Xb.astype(np.float64, copy=False)
+            else:
+                nnz_col_b = None
+                nnz_by_s_b = None
+                Xb = np.asarray(X[:, g0:g1], dtype=np.float64)
             gb = g1 - g0
             Q0_depth = None
             if use_count_model and lib_exp is not None:
@@ -368,7 +433,8 @@ def find_svgs(
                     Xs = Xb[idx_s]
                     x_sum = np.sum(Xs, axis=0)
                     x_sd = np.std(Xs, axis=0)
-                    x_nnz = np.count_nonzero(Xs, axis=0)
+                    x_nnz_b = nnz_col_b if dec.n_samples <= 1 else (nnz_by_s_b[s_i] if nnz_by_s_b is not None else None)
+                    x_nnz = x_nnz_b if x_nnz_b is not None else _col_nnz_dense(Xs)
                     act = fin_col & (x_sum > 0.0) & (x_sd > 1e-8) & (x_nnz >= 2)
                     act_idx = np.flatnonzero(act)
                     if len(act_idx) == 0:
@@ -528,7 +594,7 @@ def find_svgs(
 
                 if dec.n_samples <= 1:
                     sd = np.std(Rb, axis=0)
-                    nnz_col = np.count_nonzero(Xb, axis=0)
+                    nnz_col = nnz_col_b if (nnz_col_b is not None) else _col_nnz_dense(Xb)
                     valid_col = np.all(np.isfinite(Rb), axis=0) & (sd > 1e-8) & (nnz_col >= 2)
                     Rb = np.where(valid_col[None, :], Rb / np.maximum(sd[None, :], 1e-8), 0.0)
                     kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
@@ -551,7 +617,7 @@ def find_svgs(
                     for s_i, idx_s in enumerate(dec.sample_indices):
                         Rs = Rb[idx_s] - Rb[idx_s].mean(axis=0, keepdims=True)
                         sd_s = np.std(Rs, axis=0, keepdims=True)
-                        nnz_s = np.count_nonzero(Xb[idx_s], axis=0)
+                        nnz_s = nnz_by_s_b[s_i] if (nnz_by_s_b is not None) else _col_nnz_dense(Xb, idx_s)
                         ok_s = fin_col & (sd_s.ravel() > 1e-8) & (nnz_s >= 2)
                         ok_by_s[s_i] = ok_s.astype(np.float64)
                         Rs_n = np.where(ok_s[None, :], Rs / np.maximum(sd_s, 1e-8), 0.0)

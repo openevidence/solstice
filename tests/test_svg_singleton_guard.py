@@ -85,3 +85,97 @@ def test_focal_multicell_hotspot_power_unaffected():
     res = find_svgs(dec, X, seed=0)
     assert int(np.sum(res.qvals[:3] < 0.05)) == 3
     assert int(np.sum(res.qvals[3:] < 0.05)) == 0
+
+
+def _inject_csc_edge_cases(
+    mat_csc: sp.csc_matrix,
+    col_zero: int,
+    zero_rows: list[int],
+    col_dup: int,
+    dup_rows: list[int],
+    dup_half_val: float,
+) -> sp.csc_matrix:
+    d_parts, i_parts = [], []
+    indptr = [0]
+    for j in range(mat_csc.shape[1]):
+        s0, s1 = int(mat_csc.indptr[j]), int(mat_csc.indptr[j + 1])
+        dj = mat_csc.data[s0:s1].copy()
+        ij = mat_csc.indices[s0:s1].copy()
+        if j == col_zero:
+            ij = np.concatenate([ij, np.asarray(zero_rows, dtype=ij.dtype)])
+            dj = np.concatenate([dj, np.zeros(len(zero_rows), dtype=dj.dtype)])
+        elif j == col_dup:
+            for rr in dup_rows:
+                dj[ij == rr] = dup_half_val
+            ij = np.concatenate([ij, np.asarray(dup_rows, dtype=ij.dtype)])
+            dj = np.concatenate([dj, np.full(len(dup_rows), dup_half_val, dtype=dj.dtype)])
+        d_parts.append(dj)
+        i_parts.append(ij)
+        indptr.append(indptr[-1] + len(dj))
+    out = sp.csc_matrix(
+        (np.concatenate(d_parts), np.concatenate(i_parts), np.asarray(indptr, dtype=np.int32)),
+        shape=mat_csc.shape,
+    )
+    out.has_canonical_format = False
+    return out
+
+
+def test_sparse_explicit_zeros_duplicates_and_dense_parity():
+    """Verify explicit stored zeros, duplicate CSC coords, and dense/sparse parity (including >256-row chunking)."""
+    rng = np.random.default_rng(7313)
+    xs, ys = np.meshgrid(np.arange(20, dtype=float) * 10.0, np.arange(20, dtype=float) * 10.0)
+    coords = np.column_stack([xs.ravel(), ys.ravel()])
+    N = len(coords)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+
+    X_bg = rng.poisson(2.0, size=(N, 20)).astype(np.float32)
+    X_extra = np.zeros((N, 2), dtype=np.float32)
+    X_extra[0, 0] = 1.0  # col 20: singleton with explicit stored zeros
+    X_extra[0, 1] = 1.0  # col 21: singleton written as duplicate (0, 21) entries summing to 1.0
+    X_dn = np.hstack([X_bg, X_extra])
+
+    from solstice.svg import _col_nnz_from_csc
+
+    X_sp = _inject_csc_edge_cases(sp.csc_matrix(X_dn), 20, [1, 2], 21, [0], 0.5)
+    assert int(X_sp.indptr[21] - X_sp.indptr[20]) == 3
+    assert int(X_sp.indptr[22] - X_sp.indptr[21]) == 2
+    assert not X_sp.has_canonical_format
+    nnz_direct = _col_nnz_from_csc(X_sp)
+    assert int(nnz_direct[20]) == 1 and int(nnz_direct[21]) == 1
+    assert int(X_sp.indptr[22] - X_sp.indptr[21]) == 2
+
+    X_log_dn = np.log1p(X_dn)
+    X_log_sp = _inject_csc_edge_cases(sp.csc_matrix(X_log_dn), 20, [1, 2], 21, [0], 0.5 * float(np.log1p(1.0)))
+
+    # Single-sample: explicit zeros, duplicate coords, CSR path, multi-batch (batch_genes=7), and sparse/dense parity
+    for label, X_cur_sp, X_cur_dn in [
+        ("count", X_sp, X_dn),
+        ("count_csr", X_sp.tocsr(), X_dn),
+        ("log1p", X_log_sp, X_log_dn),
+    ]:
+        r_sp = find_svgs(dec, X_cur_sp, batch_genes=7, seed=0)
+        r_dn = find_svgs(dec, X_cur_dn, batch_genes=7, seed=0)
+        assert np.allclose(r_sp.pvals[20:], 0.95, atol=1e-12), f"{label} sparse escaped: {r_sp.pvals[20:]}"
+        assert np.allclose(r_dn.pvals[20:], 0.95, atol=1e-12), f"{label} dense escaped: {r_dn.pvals[20:]}"
+        assert np.allclose(r_sp.pvals, r_dn.pvals, atol=1e-12), f"{label} sparse/dense pval mismatch"
+        assert np.allclose(r_sp.qvals, r_dn.qvals, atol=1e-12), f"{label} sparse/dense qval mismatch"
+
+    # Multi-sample with non-sorted sample order (["B"]*200 + ["A"]*200) to verify sample_codes/sample_indices alignment
+    samples = np.array(["B"] * 200 + ["A"] * 200)
+    dec_ms = SpatialComplex(coords, samples=samples, device="cpu", seed=0)
+    X_ms_dn = X_dn.copy()
+    X_ms_dn[200:, 20:] = 0.0
+    X_ms_dn[200, 20] = 1.0  # col 20: nnz=1 in B and nnz=1 in A
+    X_ms_dn[200, 21] = 1.0  # col 21: nnz=1 in B and nnz=1 in A
+    X_ms_sp = _inject_csc_edge_cases(sp.csc_matrix(X_ms_dn), 20, [1, 201], 21, [0, 200], 0.5)
+    X_ms_log_dn = np.log1p(X_ms_dn)
+    X_ms_log_sp = _inject_csc_edge_cases(
+        sp.csc_matrix(X_ms_log_dn), 20, [1, 201], 21, [0, 200], 0.5 * float(np.log1p(1.0))
+    )
+    for label, X_cur_sp, X_cur_dn in [("ms_count", X_ms_sp, X_ms_dn), ("ms_log1p", X_ms_log_sp, X_ms_log_dn)]:
+        r_sp = find_svgs(dec_ms, X_cur_sp, batch_genes=7, seed=0)
+        r_dn = find_svgs(dec_ms, X_cur_dn, batch_genes=7, seed=0)
+        assert np.allclose(r_sp.pvals[20:], 0.95, atol=1e-12), f"{label} sparse escaped: {r_sp.pvals[20:]}"
+        assert np.allclose(r_dn.pvals[20:], 0.95, atol=1e-12), f"{label} dense escaped: {r_dn.pvals[20:]}"
+        assert np.allclose(r_sp.pvals, r_dn.pvals, atol=1e-12), f"{label} sparse/dense pval mismatch"
+        assert np.allclose(r_sp.qvals, r_dn.qvals, atol=1e-12), f"{label} sparse/dense qval mismatch"
