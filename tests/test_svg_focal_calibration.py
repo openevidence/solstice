@@ -24,10 +24,19 @@ def test_focal_intensity_respects_two_spot_permutation_floor(device):
     count[:, 2] = 1000 - count[:, :2].sum(axis=1)
 
     dec = SpatialComplex(coords, device=device, seed=0)
-    results = find_svgs(dec, count, seed=0)
-    floor = 1.0 / math.comb(len(coords), 2)
-    assert results.table["p_focal_gkf"].iloc[0] >= floor
-    assert results.qvals[1] < 0.05
+    for near_integer in (False, True):
+        observed = count.astype(float) if near_integer else count
+        if near_integer:
+            observed[len(left) + 11 + 8, 0] += 1e-7
+            observed[len(left) + 11 + 8, 2] -= 1e-7
+        assert np.ptp(observed.sum(axis=1)) == 0
+        results = find_svgs(dec, observed, seed=0)
+        # Distinct near integers have two arrangements for every integer-tie
+        # arrangement; their support floor is smaller, but never zero.
+        floor = (1.0 / (len(coords) * (len(coords) - 1)) if near_integer
+                 else 1.0 / math.comb(len(coords), 2))
+        assert results.table["p_focal_gkf"].iloc[0] >= floor
+        assert results.qvals[1] < 0.05
 
 
 @pytest.mark.parametrize("constant_probability", [False, True])
@@ -125,13 +134,20 @@ def test_focal_confirmation_preserves_nonmaximal_candidates(batched):
         np.testing.assert_array_equal(p, [expected])
 
 
-def test_focal_permutation_floor_uses_exact_count_ties_only():
-    counts = np.array([[0.0, 0.0], [1.0, 1.0], [1.0, 1.0 + 1e-7]])
-    p = np.full(2, 1e-8)
-    svg._bound_intensity_permutation_floor(
-        p, counts, np.arange(2), [np.arange(3)], np.ones(2, dtype=bool), np.full(2, -1.0),
-    )
-    np.testing.assert_allclose(p, [1.0 / 3.0, 1e-8], rtol=1e-14, atol=0.0)
+def test_focal_permutation_floor_uses_supplied_multiplicities_without_rounding():
+    from scipy import sparse
+    from solstice.canonical import is_raw_integer_counts
+
+    counts = np.array([[0., 0., 10.], [1., 1., 8.], [1., 1. + 1e-7, 8. - 1e-7]])
+    assert is_raw_integer_counts(counts)
+    assert np.ptp(counts.sum(axis=1)) == 0
+    for order in (np.arange(3), np.array([2, 0, 1])):
+        for observed in (counts[order], sparse.csr_matrix(counts[order])):
+            p = np.full(2, 1e-8)
+            svg._bound_intensity_permutation_floor(
+                p, observed, np.arange(2), [np.arange(3)], np.ones(2, dtype=bool), np.full(2, -1.0),
+            )
+            np.testing.assert_allclose(p, [1.0 / 3.0, 1.0 / 6.0], rtol=1e-14, atol=0.0)
 
 
 @pytest.mark.parametrize("continuous", [False, True])

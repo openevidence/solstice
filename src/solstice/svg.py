@@ -167,7 +167,7 @@ def _impulse_width(dec: SpatialComplex) -> int:
 
 
 def _impulse_blocks(dec: SpatialComplex, centers: np.ndarray):
-    """Bound each sparse solve's dense right-hand-side buffer."""
+    """Target the dense RHS budget, with at least one column per solve."""
     width = _impulse_width(dec)
     for start in range(0, centers.size, width):
         block = centers[start:start + width]
@@ -345,17 +345,14 @@ def _bound_intensity_permutation_floor(
     valid: np.ndarray,
     floors: np.ndarray,
 ) -> None:
-    """Use exact count multiplicities only at constant exposure within samples."""
+    """Use exact supplied-value multiplicities at constant within-sample exposure."""
     smallest = min(len(indices) for indices in sample_indices)
     for gene in np.flatnonzero(valid & (pvalues < 1.0 / smallest)):
         if floors[gene] < 0.0:
             x = counts[:, columns[gene]]
             x = x.toarray().ravel() if sp.issparse(x) else np.asarray(x).ravel()
-            # The raw count model also accepts numerically near-integer inputs.
-            # Its residuals use the supplied values, so only exact counts tie.
-            if not np.issubdtype(x.dtype, np.integer) and np.any(x != np.rint(x)):
-                floors[gene] = 0.0
-                continue
+            # The count model accepts near integers but uses their supplied
+            # values. Preserve those multiplicities without rounding ties.
             log_floor = 0.0
             for indices in sample_indices:
                 _, multiplicities = np.unique(x[indices], return_counts=True)
