@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.8.0 (2026-12-21)
+
+### Spatial Domains (`domains.py`)
+- Replaced empirical-Bayes shrunken `1/sqrt(lib_eb)` with exact unshrunken `1/sqrt(lib_raw)` in `_PoissonPearsonMatrix`, lifting all-15 fixed-K median ARI (0.5386 -> 0.5765), 5-DLPFC mean ARI (0.5264 -> 0.5497), and Slide-seqV2 `fit_anndata` ARI (0.1232 -> 0.1407), while keeping all 7 clusters intact on Stereo-seq MOB (`fixed_K = 7`) and exact label sharing across torn tissues and tissue microarrays.
+- Added exact `_BinaryCloglogMatrix` with zero-drift 1-cell `transform()` and a linear cross-fitted spatial null gate for count/binary matrices, keeping 160k × 20-gene skewed 10× depth gradients at K = 1 on 5/5 seeds (was K = 5–24) and 55k Gaussian nulls at K = 1 on 3/3 seeds.
+
+### Binary 0/1 Counts, Compositional SVGs & `transform_anndata` (`canonical.py`, `svg.py`, `anndata_io.py`)
+- Added exact alternating 1D Newton cloglog modeling (`P(B_ij = 1) = 1 - exp(-lambda_i p_j)`, `depth_model = "binary"`) cutting clipped 0/1 DLPFC Poisson-redraw nulls from 491/500 (K = 3) to 0/500 (K = 1) and thin-block SVGs from 498/500 to 0–1/500.
+- Added 2-start NB-IVW Cauchy-SNR Empirical-Bayes compositional exposure (`exposure_mode = "eb_ivw"` / `"eb_ivw_stream"` above 64M elements), cutting unbalanced mixed-region constant-gene false calls from 71–119/180 to 0–1/180 at typical depths (<= 5 counts/gene), lifting 6-tissue open SVG mean AUROC 0.8540 -> 0.8610 (5/6 higher; 13-slide mean 0.8192 -> 0.8218, 5/12 dip), and adding ~24–28% wall time on wide/large SVG workloads.
+- Generalized non-singleton gene filtering to be shift- and scale-invariant (33.5k-gene DLPFC 3-shuffle [4, 0, 0] -> [1, 0, 0], K = 1) and added `transform_anndata()` validation (silent on raw/recovered/binary inputs, `ValueError` on negative/non-finite inputs, `UserWarning` on unrecoverable continuous inputs).
+
+### Scale-Calibrated Causal CCC & Matrix-Free Precision (`ccc.py`, `coloc_m1.py`)
+- Added full-N density-normalized Parseval excess PSD variance guard (`V_spec`), B = 3 disjoint composite Harville REML on canonical `lexsort` blocks, dimensionless Laplace-smoothed receiver-off `U_lo = 1 + h / mean(h)` conditioning, `R_bar_pos * dom_diff` border control, deterministic Gram SVD, and matrix-free leave-two-out whole-transcriptome precision (`coloc_m1.py`, appending `spec_coloc_score`, `spec_coloc_p_val`, `spec_coloc_q_val` at `[-3:]`).
+- Smooth Matérn-3/2 GRF false calls drop from 39/100 q (45/100 p) to 0/100 q (1/100 p) at 65k (5 direct seeds, K = 16–23) and from 12/300 q (28/300 p) to 0/300 q (1/300 p) at 16k; Xenium 167.8k across 3 seeds recovers `CXCL12->CXCR4` (p = 0.0046–0.0091, q = 0.0137–0.0272 within-canonical on 3/3 seeds vs. 1/3 in v0.7.3) while cutting 80-pair unrelated calls from 39/240 (16.2%) to 10/240 (4.2%) at p < 0.05 (9/240 -> 1/240 at q < 0.05) and border controls from 4/4 to 2–3/4, at +26% Xenium peak memory and 1.2–3.9× CPU CCC wall time. T3 hits 15/15 varR, 14/15 constR, 0/30 hypox across 5 seeds. Three open empirically swept constants remain tracked (`w_het` and `w_lo` Laplace weight 1.0 in `ccc.py`, and `0.15 * base_jump` in `domains.py`).
+
 ## v0.7.3 — 2026-12-20
 
 ### Fixed

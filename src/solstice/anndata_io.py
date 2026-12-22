@@ -6,7 +6,7 @@ import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from .canonical import is_raw_integer_counts, recover_exact_counts
+from .canonical import is_binary_count_matrix, is_raw_integer_counts, recover_exact_counts
 from .geometry import SpatialComplex
 from .domains import DomainModel, DomainResult
 from .svg import find_svgs, SVGResult
@@ -46,6 +46,8 @@ def _resolve_anndata_counts(adata) -> tuple[np.ndarray | sp.spmatrix, bool, str,
     C_rec, info = recover_exact_counts(X_in, log_base=log_base)
     if C_rec is not None and info.get("verified", False):
         return C_rec, True, f"recovered_{info['mode']}", int(info.get("n_rows_scale_ambiguous", 0))
+    if is_binary_count_matrix(X_in):
+        return X_in, False, "binary_01", 0
     return X_in, False, "X_unverified", 0
 
 
@@ -196,29 +198,31 @@ class SOLSTICE:
         else:
             X_counts, is_raw, count_source, n_ambig_rows = _resolve_anndata_counts(adata)
             do_norm = True if norm_opt is True else is_raw
-        self._anndata_normalized_ = bool(do_norm)
         use_count_model = bool(do_norm and is_raw)
-        self._anndata_count_model_ = use_count_model
+        use_binary_model = bool((norm_opt is not False) and (not use_count_model) and count_source == "binary_01")
+        allow_dm = bool(do_norm or use_binary_model)
+        self._anndata_normalized_ = bool(do_norm)
+        self._anndata_count_model_ = bool(use_count_model or use_binary_model)
         self._anndata_count_source_ = count_source
-        self._anndata_depth_model_ = "count" if use_count_model else "off"
+        self._anndata_depth_model_ = "count" if use_count_model else ("binary" if use_binary_model else "off")
 
-        if not use_count_model:
+        if (not use_count_model) and (not use_binary_model):
             warnings.warn(
-                "SOLSTICE depth model is OFF (input is not raw integer counts and could not be exactly recovered "
-                "from layers['counts'], raw.X, or log1p/linear per-cell normalization; binary 0/1 matrices are also "
-                "excluded). Domain and SVG calls may follow sequencing-depth variation; pass raw integer counts for "
+                "SOLSTICE depth model is OFF (input is not raw integer counts, could not be exactly recovered "
+                "from layers['counts'], raw.X, or log1p/linear per-cell normalization, and is not binary 0/1). "
+                "Domain and SVG calls may follow sequencing-depth variation; pass raw integer counts for "
                 "depth-calibrated inference.",
                 UserWarning,
                 stacklevel=2,
             )
 
-        X_dom_svg = X_counts if use_count_model else (X_in if not do_norm else _normalize_cp10k_log1p(X_in))
+        X_dom_svg = X_counts if (use_count_model or use_binary_model) else (X_in if not do_norm else _normalize_cp10k_log1p(X_in))
         X_ccc = None if (lr_pairs is None or len(lr_pairs) == 0) else (_normalize_cp10k_log1p(X_counts) if use_count_model else (_normalize_cp10k_log1p(X_in) if do_norm else X_in))
 
         gene_names = np.asarray(adata.var_names)
         self.complex_ = SpatialComplex(coords, device=self.device, operator=self.operator, samples=samples, seed=self.seed)
         self.domain_model_ = DomainModel(seed=self.seed)
-        dom_res = self.domain_model_.fit(self.complex_, X_dom_svg, n_domains=n_domains, _allow_count_model=do_norm)
+        dom_res = self.domain_model_.fit(self.complex_, X_dom_svg, n_domains=n_domains, _allow_count_model=allow_dm)
         self.domain_result_ = dom_res
         self.gene_names_ = np.asarray(gene_names)
         adata.obs["solstice_domain"] = pd.Categorical(dom_res.domains.astype(str))
@@ -242,7 +246,7 @@ class SOLSTICE:
             svg_res = find_svgs(
                 self.complex_, X_dom_svg, gene_names=gene_names,
                 edge_integrity=dom_res.edge_integrity, batch_genes=batch_genes,
-                seed=self.seed, _allow_count_model=do_norm,
+                seed=self.seed, _allow_count_model=allow_dm,
             )
             adata.var["solstice_svg_pval"] = svg_res.pvals
             adata.var["solstice_svg_qval"] = svg_res.qvals
@@ -291,9 +295,28 @@ class SOLSTICE:
             )
         X_src_all = adata_new.X
         if self._anndata_count_model_:
-            X_res_new, ok_new, _, _ = _resolve_anndata_counts(adata_new)
-            if ok_new:
+            X_res_new, ok_new, src_new, _ = _resolve_anndata_counts(adata_new)
+            if ok_new or src_new == "binary_01":
                 X_src_all = X_res_new
+            else:
+                _vals = X_src_all.data if sp.issparse(X_src_all) else np.asarray(X_src_all)
+                if bool(np.any(~np.isfinite(_vals))):
+                    raise ValueError(
+                        "SOLSTICE was fit in count/binary depth mode, but transform_anndata() received non-finite "
+                        "(NaN/Inf) values in adata_new.X."
+                    )
+                if bool(np.any(_vals < 0.0)):
+                    raise ValueError(
+                        "SOLSTICE was fit in count/binary depth mode, but transform_anndata() received negative "
+                        "values in adata_new.X (e.g., z-scored or centered data). Pass raw counts in adata_new.X, "
+                        "layers['counts'], or raw.X, or unperturbed log1p/linear per-cell normalized counts."
+                    )
+                warnings.warn(
+                    "SOLSTICE was fit in count/binary depth mode, but transform_anndata() could not resolve "
+                    "raw integer or binary counts from adata_new; projecting adata_new.X without count-scale matching.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         if not missing:
             col_idx = [int(var_new.get_loc(g)) for g in self.gene_names_]
             X = X_src_all[:, col_idx] if sp.issparse(X_src_all) else np.asarray(X_src_all)[:, col_idx]

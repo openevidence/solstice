@@ -43,6 +43,216 @@ def is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
 
 
 
+
+
+def is_binary_count_matrix(X: np.ndarray | sp.spmatrix) -> bool:
+    """Detect non-constant binary {0, 1} incidence matrices (strictly disjoint from is_raw_integer_counts)."""
+    n_rows, n_cols = X.shape
+    if n_rows == 0 or n_cols == 0:
+        return False
+    if sp.issparse(X):
+        vals = X.data
+        if len(vals) == 0:
+            return False
+        if not np.all(np.isfinite(vals)):
+            return False
+        if not np.issubdtype(vals.dtype, np.bool_):
+            if float(np.min(vals)) < 0.0:
+                return False
+            if np.issubdtype(vals.dtype, np.integer):
+                if not np.all((vals == 0) | (vals == 1)):
+                    return False
+            else:
+                if not np.all((np.abs(vals) <= 1e-6) | (np.abs(vals - 1.0) <= 1e-6)):
+                    return False
+        n_ones = int(np.sum(vals > 0.5))
+        return 0 < n_ones < int(n_rows) * int(n_cols)
+    arr = np.asarray(X)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return False
+    if arr.dtype == np.bool_:
+        n_ones = int(np.sum(arr))
+        return 0 < n_ones < arr.size
+    if float(np.min(arr)) < 0.0 or float(np.max(arr)) > 1.0 + 1e-6:
+        return False
+    if np.issubdtype(arr.dtype, np.integer):
+        if not np.all((arr == 0) | (arr == 1)):
+            return False
+    else:
+        if not np.all((np.abs(arr) <= 1e-6) | (np.abs(arr - 1.0) <= 1e-6)):
+            return False
+    n_ones = int(np.sum(arr > 0.5))
+    return 0 < n_ones < arr.size
+
+
+def fit_binary_cloglog_newton(
+    B: np.ndarray | sp.spmatrix,
+    max_iter: int = 35,
+    tol: float = 1e-7,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact O(nnz) alternating 1D Newton MLE for P(B_ij = 1) = 1 - exp(-lam_i * p_j), sum_j p_j = 1.
+
+    Uses the identity d ell / d alpha_i = sum_{B_ij=1} eta/(1 - exp(-eta)) - lam_i (strictly O(nnz)),
+    exact Taylor expansion for eta < 1e-4 (reducing identically to linear Poisson when lam_i * p_j << 1),
+    and iterative peeling of empty/saturated rows and columns (saturated entries receive +inf -> q = 1).
+    """
+    N, G = B.shape
+    if sp.issparse(B):
+        Bc = B.tocsr(copy=False)
+        nz = Bc.data > 0.5
+        rows_all = np.repeat(np.arange(N, dtype=np.int64), np.diff(Bc.indptr))
+        if np.all(nz):
+            rows, cols = rows_all, Bc.indices.astype(np.int64, copy=False)
+        else:
+            rows, cols = rows_all[nz], Bc.indices[nz].astype(np.int64, copy=False)
+    else:
+        rows, cols = np.nonzero(np.asarray(B) > 0.5)
+        rows = rows.astype(np.int64, copy=False)
+        cols = cols.astype(np.int64, copy=False)
+
+    lam = np.zeros(N, dtype=np.float64)
+    p = np.zeros(G, dtype=np.float64)
+    if len(rows) == 0:
+        return lam, p
+
+    D0 = np.bincount(rows, minlength=N)
+    C0 = np.bincount(cols, minlength=G)
+    in_r = D0 > 0
+    in_c = C0 > 0
+    for _ in range(16):
+        nr = int(np.sum(in_r))
+        nc = int(np.sum(in_c))
+        if nr == 0 or nc == 0:
+            break
+        m_nz = in_r[rows] & in_c[cols]
+        Di = np.bincount(rows[m_nz], minlength=N)
+        Ci = np.bincount(cols[m_nz], minlength=G)
+        new_r = in_r & (Di > 0) & (Di < nc)
+        new_c = in_c & (Ci > 0) & (Ci < nr)
+        if np.array_equal(new_r, in_r) and np.array_equal(new_c, in_c):
+            break
+        in_r, in_c = new_r, new_c
+
+    sat_r = (D0 > 0) & (~in_r)
+    sat_c = (C0 > 0) & (~in_c)
+    lam[sat_r] = np.inf
+    p[sat_c] = np.inf
+    m_nz = in_r[rows] & in_c[cols]
+    rr, cc = rows[m_nz], cols[m_nz]
+    if len(rr) == 0:
+        return lam, p
+
+    ir = np.flatnonzero(in_r)
+    ic = np.flatnonzero(in_c)
+    Di = np.bincount(rr, minlength=N).astype(np.float64)
+    Ci = np.bincount(cc, minlength=G).astype(np.float64)
+    tot = max(float(np.sum(Di)), 1.0)
+    a = np.zeros(N, dtype=np.float64)
+    b = np.zeros(G, dtype=np.float64)
+    a[ir] = np.log(Di[ir])
+    b[ic] = np.log(Ci[ic] / tot)
+
+    def _w_ewp(eta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        sm = eta < 1e-4
+        es = np.where(sm, eta, 0.0)
+        el = np.where(sm, 1.0, eta)
+        em = np.exp(-np.minimum(el, 700.0))
+        q = -np.expm1(-np.minimum(el, 700.0))
+        w = np.where(sm, 1.0 + 0.5 * es + (es * es) / 12.0, np.where(el > 40.0, el, el / np.maximum(q, 1e-30)))
+        wp = np.where(el > 40.0, 1.0, (q - el * em) / np.maximum(q * q, 1e-30))
+        ewp = np.where(sm, es * (0.5 + es / 6.0), el * wp)
+        return w, ewp
+
+    for _ in range(max_iter):
+        lse_b = float(np.log(np.sum(np.exp(np.clip(b[ic], -40.0, 30.0)))))
+        b[ic] -= lse_b
+        a[ir] += lse_b
+
+        eta = np.exp(np.clip(a[rr] + b[cc], -40.0, 30.0))
+        w, ewp = _w_ewp(eta)
+        lv = np.exp(np.clip(a[ir], -40.0, 30.0))
+        ga = np.bincount(rr, weights=w, minlength=N)[ir] - lv
+        ha = np.maximum(lv - np.bincount(rr, weights=ewp, minlength=N)[ir], 1e-12)
+        da = np.clip(ga / ha, -2.0, 2.0)
+        a[ir] += da
+
+        sum_l = float(np.sum(np.exp(np.clip(a[ir], -40.0, 30.0))))
+        eta = np.exp(np.clip(a[rr] + b[cc], -40.0, 30.0))
+        w, ewp = _w_ewp(eta)
+        pv = np.exp(np.clip(b[ic], -40.0, 30.0))
+        psl = pv * sum_l
+        gb = np.bincount(cc, weights=w, minlength=G)[ic] - psl
+        hb = np.maximum(psl - np.bincount(cc, weights=ewp, minlength=G)[ic], 1e-12)
+        db = np.clip(gb / hb, -2.0, 2.0)
+        b[ic] += db
+        if max(float(np.max(np.abs(da))), float(np.max(np.abs(db)))) < tol:
+            break
+
+    lse_b = float(np.log(np.sum(np.exp(np.clip(b[ic], -40.0, 30.0)))))
+    b[ic] -= lse_b
+    a[ir] += lse_b
+    lam[ir] = np.exp(np.clip(a[ir], -40.0, 30.0))
+    p[ic] = np.exp(np.clip(b[ic], -40.0, 30.0))
+    return lam, p
+
+
+def solve_binary_cloglog_rows(
+    B: np.ndarray | sp.spmatrix,
+    p_fixed: np.ndarray,
+    max_iter: int = 20,
+    tol: float = 1e-7,
+) -> np.ndarray:
+    """Zero-drift out-of-sample 1D Newton MLE for per-cell lambda_i given fixed gene rates p_fixed."""
+    N = B.shape[0]
+    pf = np.asarray(p_fixed, dtype=np.float64)
+    in_c = np.isfinite(pf) & (pf > 0.0)
+    sum_p = float(np.sum(pf[in_c]))
+    lam = np.zeros(N, dtype=np.float64)
+    if sum_p <= 1e-18 or N == 0:
+        return lam
+    nc = int(np.sum(in_c))
+    if sp.issparse(B):
+        Bc = B.tocsr(copy=False)
+        nz = Bc.data > 0.5
+        rows_all = np.repeat(np.arange(N, dtype=np.int64), np.diff(Bc.indptr))
+        rows, cols = (rows_all, Bc.indices) if np.all(nz) else (rows_all[nz], Bc.indices[nz])
+    else:
+        rows, cols = np.nonzero(np.asarray(B) > 0.5)
+    m_nz = in_c[cols]
+    rr = rows[m_nz].astype(np.int64, copy=False)
+    cc = cols[m_nz].astype(np.int64, copy=False)
+    Di = np.bincount(rr, minlength=N)
+    lam[Di >= nc] = np.inf
+    in_r = (Di > 0) & (Di < nc)
+    ir = np.flatnonzero(in_r)
+    if len(ir) == 0:
+        return lam
+    mr = in_r[rr]
+    rr, cc = rr[mr], cc[mr]
+    a = np.zeros(N, dtype=np.float64)
+    a[ir] = np.log(Di[ir].astype(np.float64) / sum_p)
+    p_nz = pf[cc]
+    for _ in range(max_iter):
+        eta = np.exp(np.clip(a[rr], -40.0, 30.0)) * p_nz
+        sm = eta < 1e-4
+        es = np.where(sm, eta, 0.0)
+        el = np.where(sm, 1.0, eta)
+        em = np.exp(-np.minimum(el, 700.0))
+        q = -np.expm1(-np.minimum(el, 700.0))
+        w = np.where(sm, 1.0 + 0.5 * es + (es * es) / 12.0, np.where(el > 40.0, el, el / np.maximum(q, 1e-30)))
+        wp = np.where(el > 40.0, 1.0, (q - el * em) / np.maximum(q * q, 1e-30))
+        ewp = np.where(sm, es * (0.5 + es / 6.0), el * wp)
+        lv = np.exp(np.clip(a[ir], -40.0, 30.0)) * sum_p
+        ga = np.bincount(rr, weights=w, minlength=N)[ir] - lv
+        ha = np.maximum(lv - np.bincount(rr, weights=ewp, minlength=N)[ir], 1e-12)
+        da = np.clip(ga / ha, -2.0, 2.0)
+        a[ir] += da
+        if float(np.max(np.abs(da))) < tol:
+            break
+    lam[ir] = np.exp(np.clip(a[ir], -40.0, 30.0))
+    return lam
+
+
 def recover_exact_counts(
     X: np.ndarray | sp.spmatrix,
     log_base: float | None = None,

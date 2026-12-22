@@ -25,9 +25,10 @@ from .canonical import (
     acat_combine,
     bh_fdr,
     canonical_cell_order,
-    eb_library_size,
+    fit_binary_cloglog_newton,
     gcv_ridge_residual,
     gkf_exact_metric_pvalue,
+    is_binary_count_matrix,
     is_raw_integer_counts,
     satterthwaite_chi2_pvalue,
 )
@@ -56,6 +57,61 @@ def _center_by_sample(Xb: np.ndarray, dec: SpatialComplex) -> np.ndarray:
         Xc[idx_s] -= Xc[idx_s].mean(axis=0, keepdims=True)
     return Xc
 
+
+
+
+def _col_nnz_from_csc(
+    blk: sp.csc_matrix,
+    sample_codes: np.ndarray | None = None,
+    n_samples: int = 1,
+) -> np.ndarray:
+    """Count non-zero entries per column from a CSC slice (skips explicit zeros and duplicate coords)."""
+    if blk.nnz > 0 and not blk.has_canonical_format:
+        blk = blk.copy()
+        blk.sum_duplicates()
+    gb = blk.shape[1]
+    indptr = blk.indptr
+    data = blk.data
+    if sample_codes is None or n_samples <= 1:
+        out = np.empty(gb, dtype=np.int64)
+        for j in range(gb):
+            s0, s1 = int(indptr[j]), int(indptr[j + 1])
+            out[j] = 0 if s0 == s1 else int(np.count_nonzero(data[s0:s1]))
+        return out
+    indices = blk.indices
+    out = np.zeros((n_samples, gb), dtype=np.int64)
+    for j in range(gb):
+        s0, s1 = int(indptr[j]), int(indptr[j + 1])
+        if s0 == s1:
+            continue
+        for k0 in range(s0, s1, 4096):
+            k1 = min(s1, k0 + 4096)
+            d_k = data[k0:k1]
+            r_k = indices[k0:k1]
+            if np.any(d_k == 0):
+                r_k = r_k[d_k != 0]
+            if len(r_k) > 0:
+                out[:, j] += np.bincount(sample_codes[r_k], minlength=n_samples)
+    return out
+
+
+
+
+def _non_singleton_mask(M: np.ndarray) -> np.ndarray:
+    """Shift- and scale-invariant non-singleton mask: >= 2 entries > col min AND >= 2 entries < col max, chunked for zero peak-RSS bloat."""
+    n_rows, n_cols = M.shape
+    if n_rows < 4:
+        return np.zeros(n_cols, dtype=bool)
+    c_min = np.min(M, axis=0)
+    c_max = np.max(M, axis=0)
+    gt_cnt = np.zeros(n_cols, dtype=np.int32)
+    lt_cnt = np.zeros(n_cols, dtype=np.int32)
+    step = 1024
+    for r0 in range(0, n_rows, step):
+        blk = M[r0 : r0 + step]
+        gt_cnt += np.sum(blk > c_min[None, :], axis=0, dtype=np.int32)
+        lt_cnt += np.sum(blk < c_max[None, :], axis=0, dtype=np.int32)
+    return (gt_cnt >= 2) & (lt_cnt >= 2)
 
 
 def _build_component_projector(dec: SpatialComplex):
@@ -98,62 +154,284 @@ def _sparse_rin_col(col_csc: sp.csc_matrix, N: int) -> np.ndarray:
     return (ri - float(np.mean(ri))) / max(float(np.std(ri)), 1.0)
 
 
-def _col_nnz_from_csc(
-    blk: sp.csc_matrix,
-    sample_codes: np.ndarray | None = None,
-    n_samples: int = 1,
-) -> np.ndarray:
-    """Count non-zero entries per column from a CSC slice (skips explicit zeros and duplicate coords)."""
-    if blk.nnz > 0 and not blk.has_canonical_format:
-        blk = blk.copy()
-        blk.sum_duplicates()
-    gb = blk.shape[1]
-    indptr = blk.indptr
-    data = blk.data
-    if sample_codes is None or n_samples <= 1:
-        out = np.empty(gb, dtype=np.int64)
-        for j in range(gb):
-            s0, s1 = int(indptr[j]), int(indptr[j + 1])
-            out[j] = 0 if s0 == s1 else int(np.count_nonzero(data[s0:s1]))
-        return out
-    indices = blk.indices
-    out = np.zeros((n_samples, gb), dtype=np.int64)
-    for j in range(gb):
-        s0, s1 = int(indptr[j]), int(indptr[j + 1])
-        if s0 == s1:
-            continue
-        for k0 in range(s0, s1, 4096):
-            k1 = min(s1, k0 + 4096)
-            d_k = data[k0:k1]
-            r_k = indices[k0:k1]
-            if np.any(d_k == 0):
-                r_k = r_k[d_k != 0]
-            if len(r_k) > 0:
-                out[:, j] += np.bincount(sample_codes[r_k], minlength=n_samples)
-    return out
-
-
-def _col_nnz_dense(arr: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
-    """Count non-zero entries per column in row chunks (<= 64 KB bool temp plus one row-chunk copy when indexed)."""
-    n_cols = arr.shape[1]
-    out = np.zeros(n_cols, dtype=np.int64)
-    rc = max(1, min(256, 65536 // max(n_cols, 1)))
-    if row_idx is None:
-        n_rows = arr.shape[0]
-        for i0 in range(0, n_rows, rc):
-            out += np.count_nonzero(arr[i0 : i0 + rc], axis=0)
-    else:
-        n_rows = len(row_idx)
-        for i0 in range(0, n_rows, rc):
-            out += np.count_nonzero(arr[row_idx[i0 : i0 + rc]], axis=0)
-    return out
-
-
 def _sidak_from_min_p(p1: float, n_modes: int) -> float:
     lam = float(n_modes) * float(np.clip(p1, 1e-300, 1.0))
     pc = float(-np.expm1(-lam)) if lam < 1e-2 else float(1.0 - np.exp(-min(lam, 700.0)))
     return float(np.clip(pc, 1e-300, 1.0 - 1e-4))
 
+
+
+
+def _estimate_eb_ivw_exposure(
+    dec: SpatialComplex,
+    X: np.ndarray | sp.spmatrix,
+    X_csc: sp.csc_matrix | None,
+    lib_raw: np.ndarray,
+    lam_med: float,
+    Z_probe: np.ndarray,
+    batch_genes: int,
+    n_iter: int = 8,
+    c_se: float = 2.0,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, str]:
+    """2-start Empirical-Bayes Inverse-Variance Weighted (EB-IVW) mesoscale compositional exposure.
+
+    Alternates gene-level Cauchy-SNR weights w_j = 1 / (1 + (max(0, chi_bar_j - 1) / (c_se * se_chi))^2)
+    paired with exact NB inverse-variance weights u_j = w_j / (1 + alpha_j * mu_bar_j) and weighted
+    exposure factors f_i = sum_j u_j sX_ij / (sL_i * sum_j u_j p_j), shrunk toward 1.0 by exact
+    Empirical-Bayes sampling variance of f_i. Initialized from both (A) f = 1 (exact raw-total
+    Multinomial) and (B) median smoothed log-ratio, selecting the fixed point maximizing the effective
+    constant-gene count sum_j w_j (exact 50% compositional breakdown point). Streams when N * G > 64M;
+    the cached path chunks all float64 arithmetic in <= 8M-element blocks (no full N x G float64 copy).
+    """
+    N, G = X.shape
+    is_sp = X_csc is not None
+    if G < 2 or N < 4:
+        return np.ones(N, dtype=np.float64), None, None, "raw"
+
+    sL = np.maximum(dec.solve_resolvent(lib_raw, lam_med), 1e-12)
+    RZ = dec.solve_resolvent(Z_probe, lam_med)
+    n_eff_i = 1.0 / np.maximum(np.mean(RZ * RZ, axis=1), 1e-12)
+    del RZ
+
+    S = dec.n_samples
+    pg_list = [np.zeros(G, dtype=np.float64) for _ in range(S)]
+    al_list = [np.zeros(G, dtype=np.float64) for _ in range(S)]
+    tot_list = [max(float(np.sum(lib_raw[ix])), 0.0) for ix in dec.sample_indices]
+    lmean_list = [float(np.mean(lib_raw[ix])) if len(ix) > 0 else 0.0 for ix in dec.sample_indices]
+    use_cache = (int(N) * int(G) <= 64_000_000)
+    sX_cache = np.empty((N, G), dtype=np.float32) if use_cache else None
+    n_bins = 256
+    h_lo, h_hi = -4.0, 4.0
+    h_sc = float(n_bins - 1) / (h_hi - h_lo)
+    med_hist = np.zeros((N, n_bins), dtype=np.int32) if not use_cache else None
+    fin_g = np.zeros(G, dtype=bool)
+
+    for g0 in range(0, G, batch_genes):
+        g1 = min(G, g0 + batch_genes)
+        Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
+        fg = np.all(np.isfinite(Xb), axis=0)
+        fin_g[g0:g1] = fg
+        if not np.any(fg):
+            if sX_cache is not None:
+                sX_cache[:, g0:g1] = 0.0
+            continue
+        fi_loc = np.flatnonzero(fg)
+        Xa = Xb[:, fi_loc]
+        sXa = np.maximum(dec.solve_resolvent(Xa, lam_med), 0.0)
+        if sX_cache is not None:
+            sX_cache[:, g0:g1] = 0.0
+            sX_cache[:, g0 + fi_loc] = sXa.astype(np.float32)
+        for s_i, idx_s in enumerate(dec.sample_indices):
+            ts = tot_list[s_i]
+            if ts <= 1e-12 or len(idx_s) < 2:
+                continue
+            ls = lib_raw[idx_s]
+            Xs = Xa[idx_s]
+            pg_b = np.sum(Xs, axis=0) / ts
+            pg_list[s_i][g0 + fi_loc] = pg_b
+            mu0 = ls[:, None] * pg_b[None, :]
+            v0 = mu0 * np.maximum(1.0 - pg_b[None, :], 0.0)
+            df0 = Xs - mu0
+            al_b = np.maximum(0.0, np.sum(df0 * df0 - v0, axis=0) / np.maximum(np.sum(mu0 * mu0, axis=0), 1e-12))
+            al_list[s_i][g0 + fi_loc] = al_b
+            if med_hist is not None:
+                ok_loc = np.flatnonzero(pg_b > 0.0)
+                if len(ok_loc) > 0:
+                    mu_s = sL[idx_s, None] * pg_b[None, ok_loc]
+                    lr = np.log(np.maximum(sXa[np.ix_(idx_s, ok_loc)], 1e-12) / np.maximum(mu_s, 1e-12))
+                    bi = np.clip(np.rint((lr - h_lo) * h_sc).astype(np.int32), 0, n_bins - 1)
+                    for cj in range(bi.shape[1]):
+                        med_hist[idx_s, bi[:, cj]] += 1
+
+    f_out = np.ones(N, dtype=np.float64)
+    wj_out = np.ones((S, G), dtype=np.float64)
+    we_out = np.zeros((S, G), dtype=np.float64)
+    any_updated = False
+
+    if use_cache and sX_cache is not None:
+        for s_i, idx_s in enumerate(dec.sample_indices):
+            ns = len(idx_s)
+            ts = tot_list[s_i]
+            if ns < 4 or ts <= 1e-12:
+                continue
+            pg = pg_list[s_i]
+            ok_idx = np.flatnonzero(fin_g & (pg > 0.0))
+            ga = len(ok_idx)
+            if ga < 2:
+                continue
+            ls = lib_raw[idx_s]
+            sls = sL[idx_s]
+            ne_s = np.maximum(n_eff_i[idx_s], 1.0)
+            ne_safe = ne_s[:, None]
+            pga = pg[ok_idx]
+            ala = al_list[s_i][ok_idx]
+            mu_bar = lmean_list[s_i] * pga
+            nb_scale = 1.0 / (1.0 + ala * mu_bar)
+            single_s = (S == 1)
+            df_dom = max(float(ns) / float(np.mean(ne_s)), 2.0)
+            z_den = max(c_se * float(np.sqrt(2.0 / df_dom)), 1e-6)
+
+            r_chk = max(1, min(ns, int(8_000_000 // max(ga, 1))))
+            log_pga = np.log(np.maximum(pga, 1e-12))[None, :]
+            med_r = np.empty(ns, dtype=np.float64)
+            for i0 in range(0, ns, r_chk):
+                i1 = min(ns, i0 + r_chk)
+                rb = (sX_cache[i0:i1, ok_idx] if single_s else sX_cache[np.ix_(idx_s[i0:i1], ok_idx)]).astype(np.float64)
+                lr = np.log(np.maximum(rb, 1e-12)) - np.log(np.maximum(sls[i0:i1], 1e-12))[:, None] - log_pga
+                med_r[i0:i1] = np.exp(np.median(lr, axis=1))
+            med_r = np.clip(np.where(np.isfinite(med_r) & (med_r > 0.0), med_r, 1.0), 0.05, 20.0)
+            med_r *= ts / max(float(np.sum(ls * med_r)), 1e-12)
+
+            c_chk = max(16, min(ga, int(8_000_000 // max(ns, 1))))
+            best_sc = -1.0
+            best_f = np.ones(ns, dtype=np.float64)
+            best_u = nb_scale.copy()
+            for f0 in (np.ones(ns, dtype=np.float64), med_r):
+                f_i = f0.copy()
+                w_j = np.ones(ga, dtype=np.float64)
+                for _ in range(n_iter):
+                    u_prev = w_j * nb_scale
+                    up_sum = max(float(np.sum(u_prev * pga)), 1e-12)
+                    f_sls = (f_i * sls)[:, None]
+                    num = np.zeros(ns, dtype=np.float64)
+                    w_new = np.empty(ga, dtype=np.float64)
+                    for j0 in range(0, ga, c_chk):
+                        j1 = min(ga, j0 + c_chk)
+                        oj = ok_idx[j0:j1]
+                        sb = (sX_cache[:, oj] if single_s else sX_cache[np.ix_(idx_s, oj)]).astype(np.float64)
+                        pg_c = pga[j0:j1][None, :]
+                        al_c = ala[j0:j1][None, :]
+                        we_c = (u_prev[j0:j1] * pga[j0:j1])[None, :] / up_sum
+                        mu_s = f_sls * pg_c
+                        v_null = np.maximum(mu_s * (np.maximum(1.0 - we_c, 0.0) + al_c * mu_s) / ne_safe, 1e-12)
+                        ex = np.maximum(0.0, np.mean(((sb - mu_s) ** 2) / v_null, axis=0) - 1.0)
+                        zv = ex / z_den
+                        wc = 1.0 / (1.0 + zv * zv)
+                        w_new[j0:j1] = wc
+                        num += sb @ (wc * nb_scale[j0:j1])
+                    w_j = w_new
+                    u_j = w_j * nb_scale
+                    den = sls * max(float(np.sum(u_j * pga)), 1e-12)
+                    f_new = num / np.maximum(den, 1e-12)
+                    # Exact Empirical-Bayes shrinkage of f_new toward 1.0 by its smoothed sampling variance
+                    # Var(sum u_j sX_ij) = sum u_j^2 * sL_i p_j (1 + alpha_j sL_i p_j) / n_eff_i
+                    s_u2p = float(np.sum(u_j * u_j * pga))
+                    s_u2ap2 = float(np.sum(u_j * u_j * ala * pga * pga))
+                    v_f = (sls * s_u2p + (sls * sls) * s_u2ap2) / np.maximum(ne_s * den * den, 1e-12)
+                    tau2 = max(0.0, float(np.var(f_new - 1.0)) - float(np.mean(v_f)))
+                    w_eb = tau2 / np.maximum(tau2 + v_f, 1e-12)
+                    f_new = 1.0 + w_eb * (f_new - 1.0)
+                    f_new = np.where(np.isfinite(f_new) & (f_new > 1e-6), f_new, 1.0)
+                    f_new *= ts / max(float(np.sum(ls * f_new)), 1e-12)
+                    f_i = f_new
+                sc_v = float(np.sum(w_j))
+                if sc_v > best_sc + 1e-9:
+                    best_sc = sc_v
+                    best_f = f_i
+                    best_u = w_j * nb_scale
+            f_out[idx_s] = best_f
+            wj_out[s_i, ok_idx] = best_u / max(float(np.max(best_u)), 1e-12)
+            we_out[s_i, ok_idx] = (best_u * pga) / max(float(np.sum(best_u * pga)), 1e-12)
+            any_updated = True
+        del sX_cache
+        return f_out, wj_out, we_out, ("eb_ivw" if any_updated else "raw")
+
+    # Streaming path (N * G > 64M): row-chunked 256-bin median for Seed B + n_iter_st streaming passes
+    med_all = np.ones(N, dtype=np.float64)
+    if med_hist is not None:
+        for i0 in range(0, N, 8192):
+            i1 = min(N, i0 + 8192)
+            cs = np.cumsum(med_hist[i0:i1], axis=1)
+            half = np.maximum((cs[:, -1:] + 1) // 2, 1)
+            b_med = np.argmax(cs >= half, axis=1)
+            med_all[i0:i1] = np.where(cs[:, -1] > 0, np.exp(h_lo + b_med / h_sc), 1.0)
+        del med_hist
+    for s_i, idx_s in enumerate(dec.sample_indices):
+        ts = tot_list[s_i]
+        if ts > 1e-12 and len(idx_s) > 0:
+            mr = np.clip(med_all[idx_s], 0.05, 20.0)
+            med_all[idx_s] = mr * (ts / max(float(np.sum(lib_raw[idx_s] * mr)), 1e-12))
+
+    nb_list = [1.0 / (1.0 + al_list[s_i] * (lmean_list[s_i] * pg_list[s_i])) for s_i in range(S)]
+    f_cand = [np.ones(N, dtype=np.float64), med_all]
+    w_cand = [np.ones((S, G), dtype=np.float64), np.ones((S, G), dtype=np.float64)]
+    zden_by_s = [
+        max(c_se * float(np.sqrt(2.0 / max(float(len(ix)) / max(float(np.mean(n_eff_i[ix])), 1.0), 2.0))), 1e-6)
+        if len(ix) > 0 else 1.0
+        for ix in dec.sample_indices
+    ]
+    n_it_st = min(n_iter, 6)
+    for _ in range(n_it_st):
+        up_sum_c = [[max(float(np.sum(w_cand[ci][s_i] * nb_list[s_i] * pg_list[s_i])), 1e-12) for s_i in range(S)] for ci in range(2)]
+        num_c = [np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64)]
+        for g0 in range(0, G, batch_genes):
+            g1 = min(G, g0 + batch_genes)
+            fg = fin_g[g0:g1]
+            if not np.any(fg):
+                continue
+            Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
+            fi_loc = np.flatnonzero(fg)
+            sXa = np.maximum(dec.solve_resolvent(Xb[:, fi_loc], lam_med), 0.0)
+            g_glob = g0 + fi_loc
+            for s_i, idx_s in enumerate(dec.sample_indices):
+                if tot_list[s_i] <= 1e-12 or len(idx_s) < 4:
+                    continue
+                pg_b = pg_list[s_i][g_glob]
+                ok_b = pg_b > 0.0
+                if not np.any(ok_b):
+                    continue
+                ol = np.flatnonzero(ok_b)
+                gg = g_glob[ol]
+                pga = pg_b[ol]
+                ala = al_list[s_i][gg]
+                nba = nb_list[s_i][gg]
+                sX_s = sXa[np.ix_(idx_s, ol)]
+                mu_base = sL[idx_s, None] * pga[None, :]
+                ne_s = np.maximum(n_eff_i[idx_s, None], 1.0)
+                zd_s = zden_by_s[s_i]
+                for ci in range(2):
+                    fi_s = f_cand[ci][idx_s]
+                    we_b = (w_cand[ci][s_i, gg] * nba * pga) / up_sum_c[ci][s_i]
+                    mu_s = fi_s[:, None] * mu_base
+                    vn = np.maximum(mu_s * (np.maximum(1.0 - we_b[None, :], 0.0) + ala[None, :] * mu_s) / ne_s, 1e-12)
+                    zv = np.maximum(0.0, np.mean(((sX_s - mu_s) ** 2) / vn, axis=0) - 1.0) / zd_s
+                    wj_new = 1.0 / (1.0 + zv * zv)
+                    w_cand[ci][s_i, gg] = wj_new
+                    num_c[ci][idx_s] += sX_s @ (wj_new * nba)
+        for ci in range(2):
+            for s_i, idx_s in enumerate(dec.sample_indices):
+                ts = tot_list[s_i]
+                if ts <= 1e-12 or len(idx_s) < 4:
+                    continue
+                pga = pg_list[s_i]
+                ala = al_list[s_i]
+                uj = np.where(fin_g & (pga > 0.0), w_cand[ci][s_i] * nb_list[s_i], 0.0)
+                sls = sL[idx_s]
+                ne_s = np.maximum(n_eff_i[idx_s], 1.0)
+                den = sls * max(float(np.sum(uj * pga)), 1e-12)
+                fn = num_c[ci][idx_s] / np.maximum(den, 1e-12)
+                s_u2p = float(np.sum(uj * uj * pga))
+                s_u2ap2 = float(np.sum(uj * uj * ala * pga * pga))
+                v_f = (sls * s_u2p + (sls * sls) * s_u2ap2) / np.maximum(ne_s * den * den, 1e-12)
+                tau2 = max(0.0, float(np.var(fn - 1.0)) - float(np.mean(v_f)))
+                fn = 1.0 + (tau2 / np.maximum(tau2 + v_f, 1e-12)) * (fn - 1.0)
+                fn = np.where(np.isfinite(fn) & (fn > 1e-6), fn, 1.0)
+                f_cand[ci][idx_s] = fn * (ts / max(float(np.sum(lib_raw[idx_s] * fn)), 1e-12))
+
+    for s_i, idx_s in enumerate(dec.sample_indices):
+        ok = fin_g & (pg_list[s_i] > 0.0)
+        if int(np.sum(ok)) < 2 or tot_list[s_i] <= 1e-12 or len(idx_s) < 4:
+            continue
+        sc0 = float(np.sum(w_cand[0][s_i, ok]))
+        sc1 = float(np.sum(w_cand[1][s_i, ok]))
+        ci = 1 if sc1 > sc0 + 1e-9 else 0
+        f_out[idx_s] = f_cand[ci][idx_s]
+        uj = w_cand[ci][s_i, ok] * nb_list[s_i][ok]
+        wj_out[s_i, ok] = uj / max(float(np.max(uj)), 1e-12)
+        wp = uj * pg_list[s_i][ok]
+        we_out[s_i, ok] = wp / max(float(np.sum(wp)), 1e-12)
+        any_updated = True
+    return f_out, wj_out, we_out, ("eb_ivw_stream" if any_updated else "raw")
 
 def find_svgs(
     dec: SpatialComplex,
@@ -377,11 +655,22 @@ def find_svgs(
     is_sp = sp.issparse(X)
     X_csc = X.tocsc() if is_sp else None
     use_count_model = bool(_allow_count_model and state_basis is None and is_raw_integer_counts(X))
+    use_binary_model = bool(_allow_count_model and state_basis is None and (not use_count_model) and is_binary_count_matrix(X))
     lib_raw = np.maximum(row_s1, 0.0) if use_count_model else None
+    bin_lam = None
+    bin_p_list = None
+    if use_binary_model:
+        bin_lam = np.zeros(N, dtype=np.float64)
+        bin_p_list = []
+        for idx_s in dec.sample_indices:
+            Xs_b = (X_csc[idx_s] if is_sp else X[idx_s])
+            ls_b, ps_b = fit_binary_cloglog_newton(Xs_b)
+            bin_lam[idx_s] = ls_b
+            bin_p_list.append(ps_b)
     use_lso_ben = (state_basis is None)
-    use_sparse_rin = bool(is_sp and state_basis is None and dec.n_samples <= 1 and not use_count_model)
+    use_sparse_rin = bool(is_sp and state_basis is None and dec.n_samples <= 1 and (not use_count_model) and (not use_binary_model))
 
-    def _score_genes(lib_exp: np.ndarray | None, null_mask: np.ndarray | None):
+    def _score_genes(lib_exp: np.ndarray | None, wj_mat: np.ndarray | None = None, we_mat: np.ndarray | None = None):
         P_all_cur = np.ones((n_comp, G), dtype=np.float64)
         p_glob_cur = np.ones(G, dtype=np.float64)
         p_gkf_cur = np.ones(G, dtype=np.float64)
@@ -389,21 +678,7 @@ def find_svgs(
 
         for g0 in range(0, G, batch_genes):
             g1 = min(G, g0 + batch_genes)
-            if is_sp and X_csc is not None:
-                X_blk = X_csc[:, g0:g1]
-                if dec.n_samples <= 1:
-                    nnz_col_b = _col_nnz_from_csc(X_blk)
-                    nnz_by_s_b = None
-                else:
-                    nnz_col_b = None
-                    nnz_by_s_b = _col_nnz_from_csc(X_blk, dec.sample_codes, dec.n_samples)
-                Xb = X_blk.toarray()
-                del X_blk
-                Xb = Xb.astype(np.float64, copy=False)
-            else:
-                nnz_col_b = None
-                nnz_by_s_b = None
-                Xb = np.asarray(X[:, g0:g1], dtype=np.float64)
+            Xb = X_csc[:, g0:g1].toarray().astype(np.float64) if is_sp else np.asarray(X[:, g0:g1], dtype=np.float64)
             gb = g1 - g0
             Q0_depth = None
             if use_count_model and lib_exp is not None:
@@ -422,7 +697,7 @@ def find_svgs(
                 ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
                 kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
                 fin_col = np.all(np.isfinite(Xb), axis=0)
-                in_null_b = null_mask[g0:g1] if null_mask is not None else np.ones(gb, dtype=bool)
+                pass
 
                 for s_i, idx_s in enumerate(dec.sample_indices):
                     ns = len(idx_s)
@@ -433,20 +708,19 @@ def find_svgs(
                     Xs = Xb[idx_s]
                     x_sum = np.sum(Xs, axis=0)
                     x_sd = np.std(Xs, axis=0)
-                    x_nnz_b = nnz_col_b if dec.n_samples <= 1 else (nnz_by_s_b[s_i] if nnz_by_s_b is not None else None)
-                    x_nnz = x_nnz_b if x_nnz_b is not None else _col_nnz_dense(Xs)
-                    act = fin_col & (x_sum > 0.0) & (x_sd > 1e-8) & (x_nnz >= 2)
+                    act = fin_col & (x_sum > 0.0) & _non_singleton_mask(Xs) & (x_sd > 1e-8)
                     act_idx = np.flatnonzero(act)
                     if len(act_idx) == 0:
                         continue
                     Xa = Xs[:, act_idx]
-                    in_n_a = in_null_b[act_idx]
                     ga = len(act_idx)
 
                     p_g = x_sum[act_idx] / l_tot_s
                     muj = lib_s[:, None] * p_g[None, :]
-                    # Exact Binomial variance (1 - p_g) when gene j is part of lib_exp; Poisson baseline when excluded
-                    v_base = np.where(in_n_a[None, :], muj * np.maximum(1.0 - np.minimum(p_g[None, :], 1.0), 0.0), muj)
+                    # Continuous Multinomial-Poisson variance: (1 - w_eff_j) smoothly interpolates Binomial (1 - p_j) and Poisson (1)
+                    we_a = we_mat[s_i, g0 + act_idx] if we_mat is not None else p_g
+                    wj_a = wj_mat[s_i, g0 + act_idx] if wj_mat is not None else np.ones(ga, dtype=np.float64)
+                    v_base = muj * np.maximum(1.0 - np.minimum(we_a[None, :], 1.0), 0.0)
                     diff = Xa - muj
                     aj_tot = np.maximum(
                         0.0, np.sum(diff * diff - v_base, axis=0) / np.maximum(np.sum(muj * muj, axis=0), 1e-12)
@@ -461,7 +735,7 @@ def find_svgs(
                     if not np.all(ok_a):
                         act_idx = act_idx[ok_a]
                         Xa = Xa[:, ok_a]
-                        in_n_a = in_n_a[ok_a]
+                        wj_a = wj_a[ok_a]
                         rj = rj[:, ok_a]
                         sd_r = sd_r[ok_a]
                         ga = len(act_idx)
@@ -475,7 +749,7 @@ def find_svgs(
                     R_int[np.ix_(idx_s, act_idx)] = ra / sd_ra[None, :]
 
                     # Unshrunken leave-gene-out exposure for Q0_depth (independent of X_ij, zero shrinkage bias)
-                    l_eff = np.where(in_n_a[None, :], np.maximum(lib_s[:, None] - Xa, 0.0), lib_s[:, None])
+                    l_eff = np.maximum(lib_s[:, None] - wj_a[None, :] * Xa, 0.0)
 
                     # 64-bin equal-count depth-quantile monotone hurdle-Poisson Bernoulli profile-MLE for Q0_depth:
                     # q_i(pi, c) = (1 - pi) * (1 - exp(-c * l_eff_i)) with exact full-N Newton matching mean(q_i) == p_obs.
@@ -586,6 +860,54 @@ def find_svgs(
                     kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
                 else:
                     kappa4 = None
+            elif use_binary_model and bin_lam is not None and bin_p_list is not None:
+                Rb = np.zeros((N, gb), dtype=np.float64)
+                R_int = np.zeros((N, gb), dtype=np.float64)
+                Q0_depth = np.zeros((N, gb), dtype=np.float64)
+                valid_col = np.zeros(gb, dtype=bool)
+                ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
+                kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64) if dec.n_samples > 1 else None
+                for s_i, idx_s in enumerate(dec.sample_indices):
+                    ns = len(idx_s)
+                    if ns < 2:
+                        continue
+                    Bs = Xb[idx_s]
+                    cs = np.sum(Bs > 0.5, axis=0)
+                    ls = bin_lam[idx_s]
+                    ps = bin_p_list[s_i][g0:g1]
+                    # Compute exact q_ij = 1 - exp(-lam_i * p_j), handling +inf saturation cleanly
+                    with np.errstate(invalid="ignore", over="ignore"):
+                        eta = ls[:, None] * ps[None, :]
+                    eta = np.where(np.isnan(eta), 0.0, eta)
+                    Qs = -np.expm1(-np.minimum(eta, 700.0))
+                    Qs = np.clip(Qs, 0.0, 1.0)
+                    Q0_depth[idx_s] = Qs
+                    act = (cs >= 2) & (cs <= ns - 2) & (np.isfinite(ps)) & (ps > 0.0)
+                    ai = np.flatnonzero(act)
+                    if len(ai) == 0:
+                        continue
+                    Qa = Qs[:, ai]
+                    va = Qa * (1.0 - Qa)
+                    rj = np.where(va > 1e-8, (Bs[:, ai] - Qa) / np.sqrt(np.maximum(va, 1e-8)), 0.0)
+                    rj -= np.mean(rj, axis=0, keepdims=True)
+                    sd_r = np.std(rj, axis=0)
+                    ok_a = sd_r > 1e-8
+                    if not np.any(ok_a):
+                        continue
+                    ai = ai[ok_a]
+                    rjs = rj[:, ok_a] / sd_r[ok_a][None, :]
+                    Rb[np.ix_(idx_s, ai)] = rjs
+                    ra = np.arcsinh(rjs)
+                    ra -= np.mean(ra, axis=0, keepdims=True)
+                    R_int[np.ix_(idx_s, ai)] = ra / np.maximum(np.std(ra, axis=0), 1.0)[None, :]
+                    valid_col[ai] = True
+                    if ok_by_s is not None and kappa4_by_s is not None:
+                        ok_by_s[s_i, ai] = 1.0
+                        kappa4_by_s[s_i, ai] = np.maximum(0.0, np.mean(rjs ** 4, axis=0) - 3.0)
+                if dec.n_samples <= 1:
+                    kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
+                else:
+                    kappa4 = None
             else:
                 if state_basis is not None:
                     Rb, _ = gcv_ridge_residual(state_basis, Xb, device=dec.device)
@@ -594,8 +916,7 @@ def find_svgs(
 
                 if dec.n_samples <= 1:
                     sd = np.std(Rb, axis=0)
-                    nnz_col = nnz_col_b if (nnz_col_b is not None) else _col_nnz_dense(Xb)
-                    valid_col = np.all(np.isfinite(Rb), axis=0) & (sd > 1e-8) & (nnz_col >= 2)
+                    valid_col = np.all(np.isfinite(Rb), axis=0) & _non_singleton_mask(Xb) & (sd > 1e-8)
                     Rb = np.where(valid_col[None, :], Rb / np.maximum(sd[None, :], 1e-8), 0.0)
                     kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
                     ok_by_s = kappa4_by_s = None
@@ -617,8 +938,7 @@ def find_svgs(
                     for s_i, idx_s in enumerate(dec.sample_indices):
                         Rs = Rb[idx_s] - Rb[idx_s].mean(axis=0, keepdims=True)
                         sd_s = np.std(Rs, axis=0, keepdims=True)
-                        nnz_s = nnz_by_s_b[s_i] if (nnz_by_s_b is not None) else _col_nnz_dense(Xb, idx_s)
-                        ok_s = fin_col & (sd_s.ravel() > 1e-8) & (nnz_s >= 2)
+                        ok_s = fin_col & _non_singleton_mask(Xb[idx_s]) & (sd_s.ravel() > 1e-8)
                         ok_by_s[s_i] = ok_s.astype(np.float64)
                         Rs_n = np.where(ok_s[None, :], Rs / np.maximum(sd_s, 1e-8), 0.0)
                         Rb[idx_s] = Rs_n
@@ -739,7 +1059,7 @@ def find_svgs(
                 p_gkf_cur[g0:g1] = np.minimum(p_gkf_cur[g0:g1], pk)
 
             # Use linear zero-mean Rb for Whittle under the count model (prevents arcsinh skewness step ringing on depth blocks)
-            R_whit = Rb if use_count_model else R_int
+            R_whit = Rb if (use_count_model or use_binary_model) else R_int
             for j in range(gb):
                 if not valid_col[j]:
                     continue
@@ -778,10 +1098,30 @@ def find_svgs(
         qvals_cur = bh_fdr(pvals_cur)
         return p_glob_cur, p_gkf_cur, p_whit_cur, pvals_cur, qvals_cur
 
-    exposure_mode = "raw" if (use_count_model and lib_raw is not None) else "off"
+    exposure_mode = "binary_cloglog" if use_binary_model else ("raw" if (use_count_model and lib_raw is not None) else "off")
     exposure_max_log = 0.0
     exposure_rms_log = 0.0
-    p_glob_min, p_gkf_min, p_whit_arr, pvals, qvals = _score_genes(lib_raw, np.ones(G, dtype=bool))
+    lib_use = lib_raw
+    wj_mat = None
+    we_mat = None
+    if use_count_model and lib_raw is not None and G >= 2:
+        lam_med = float(lams[-2]) if len(lams) >= 2 else float(lams[-1])
+        f_eb, wj_mat, we_mat, exposure_mode = _estimate_eb_ivw_exposure(
+            dec, X, X_csc, lib_raw, lam_med, Z_p1, batch_genes=batch_genes,
+        )
+        lib_cand = lib_raw * f_eb
+        for idx_s in dec.sample_indices:
+            ts_raw = float(np.sum(lib_raw[idx_s]))
+            ts_new = float(np.sum(lib_cand[idx_s]))
+            if ts_raw > 1e-12 and ts_new > 1e-12:
+                lib_cand[idx_s] *= (ts_raw / ts_new)
+                ok_l = lib_raw[idx_s] > 0.0
+                if np.any(ok_l):
+                    lr = np.log(np.maximum(lib_cand[idx_s][ok_l] / lib_raw[idx_s][ok_l], 1e-12))
+                    exposure_max_log = max(exposure_max_log, float(np.max(np.abs(lr))))
+                    exposure_rms_log = max(exposure_rms_log, float(np.sqrt(np.mean(lr ** 2))))
+        lib_use = lib_cand
+    p_glob_min, p_gkf_min, p_whit_arr, pvals, qvals = _score_genes(lib_use, wj_mat, we_mat)
 
     scores = -np.log10(np.clip(pvals, 1e-300, 1.0))
 

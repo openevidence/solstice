@@ -5,7 +5,7 @@ import scipy.sparse as sp
 import pytest
 from sklearn.metrics import adjusted_rand_score, roc_auc_score
 
-from solstice import SOLSTICE, SpatialComplex
+from solstice import SOLSTICE, SpatialComplex, find_signaling
 from solstice.domains import DomainModel
 from solstice.geometry import _void_pruned_knn_nd
 
@@ -1422,7 +1422,7 @@ def test_v073_duplicated_coords_invariance_and_state_basis_regression():
     assert rs_k.pvals.shape == (20,) and np.all(np.isfinite(rs_k.pvals))
     assert rs_k.exposure_mode == "off"
     rs_raw = find_svgs(dec, X_cnt, seed=0)
-    assert rs_raw.exposure_mode == "raw"
+    assert rs_raw.exposure_mode in ("eb_ivw", "eb_ivw_stream")
 
 
 def test_v073_e6_count_resolution_recovery_controls_and_warnings():
@@ -1495,13 +1495,13 @@ def test_v073_e6_count_resolution_recovery_controls_and_warnings():
     assert m_rec.domain_result_.n_domains == 1
     assert int((a_rec.var["solstice_svg_qval"] < 0.05).sum()) == 0
 
-    # E6c: binary 0/1 stays depth_model='off' + warns once
+    # E6c (v0.8.0): binary 0/1 uses exact alternating 1D Newton cloglog model (depth_model='binary', zero warning)
     a_bin = ad.AnnData(X=sp.csr_matrix(np.clip(X_int.toarray(), 0.0, 1.0).astype(np.float32)), obsm={"spatial": coords.copy()})
     with warnings.catch_warnings(record=True) as w_bin:
         warnings.simplefilter("always")
         SOLSTICE(device="cpu", seed=0).fit_anndata(a_bin, n_domains=None, run_svgs=False)
-    assert a_bin.uns["solstice_meta"]["depth_model"] == "off"
-    assert any("depth model is OFF" in str(w.message) for w in w_bin)
+    assert a_bin.uns["solstice_meta"]["depth_model"] == "binary"
+    assert not any("depth model is OFF" in str(w.message) for w in w_bin)
 
     # E6d: continuous z-scored stays depth_model='off' + warns once
     a_cont = ad.AnnData(X=((Xd - Xd.mean(0)) / np.maximum(Xd.std(0), 1e-8)).astype(np.float32), obsm={"spatial": coords.copy()})
@@ -1510,3 +1510,471 @@ def test_v073_e6_count_resolution_recovery_controls_and_warnings():
         SOLSTICE(device="cpu", seed=0).fit_anndata(a_cont, n_domains=None, run_svgs=False)
     assert a_cont.uns["solstice_meta"]["depth_model"] == "off"
     assert any("depth model is OFF" in str(w.message) for w in w_cont)
+
+
+def test_v080_binary_cloglog_null_and_zero_drift_transform():
+    """Verify exact alternating 1D Newton cloglog binary 0/1 model: Poisson-limit parity, depth-null calibration, and 1-cell transform invariance."""
+    from solstice.canonical import fit_binary_cloglog_newton, is_binary_count_matrix, is_raw_integer_counts
+    from solstice.svg import find_svgs
+
+    rng = np.random.default_rng(42)
+    N, G = 1600, 120
+    gx, gy = np.meshgrid(np.arange(40.0), np.arange(40.0))
+    coords = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (N, 2))
+    left = coords[:, 0] < 20.0
+    lam_true = np.where(left, 100.0, 500.0) * rng.uniform(0.7, 1.3, N)
+    p_true = rng.dirichlet(np.full(G, 1.5))
+    B_null = sp.csr_matrix((rng.poisson(np.outer(lam_true, p_true)) > 0).astype(np.float32))
+    assert is_binary_count_matrix(B_null)
+    assert not is_raw_integer_counts(B_null)
+
+    m = SOLSTICE(device="cpu", seed=0)
+    rd = m.fit(B_null, coords, n_domains=None)
+    rs = find_svgs(m.complex_, B_null, seed=0)
+    assert rd.n_domains == 1, f"Binary 5x depth-block null split into K={rd.n_domains}"
+    assert int(np.sum(rs.qvals < 0.05)) <= 1, f"Binary depth-block null inflated: {int(np.sum(rs.qvals < 0.05))}/{G}"
+    assert rs.exposure_mode == "binary_cloglog"
+
+    # Sparse Poisson limit (eta << 1): lam_hat matches detection totals D_i
+    B_sp = sp.csr_matrix((rng.poisson(np.outer(rng.uniform(0.5, 3.0, 1000), np.full(200, 0.005))) > 0).astype(np.float32))
+    lam_h, _ = fit_binary_cloglog_newton(B_sp)
+    D = np.asarray(B_sp.sum(axis=1), dtype=np.float64).ravel()
+    assert float(np.corrcoef(lam_h, D)[0, 1]) > 0.999
+
+    # Zero-drift 1-cell vs batch expression-only transform on binary 0/1
+    m2 = SOLSTICE(device="cpu", seed=0)
+    m2.fit(B_null, coords, n_domains=2)
+    emb_b = m2.domain_model_.transform(None, B_null[:16]).embedding_bv
+    emb_1 = np.vstack([m2.domain_model_.transform(None, B_null[i : i + 1]).embedding_bv for i in range(16)])
+    assert float(np.max(np.abs(emb_b - emb_1))) < 1e-12
+
+
+def test_v080_eb_ivw_exposure_unbalanced_and_balanced_60pct():
+    """Verify 2-start EB-IVW SVG exposure controls both unbalanced one-sided shifts and balanced 60%-marker multi-domain tissues."""
+    from solstice.svg import find_svgs
+
+    rng = np.random.default_rng(42)
+    N, G = 2500, 200
+    gx, gy = np.meshgrid(np.arange(50.0), np.arange(50.0))
+    coords = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (N, 2))
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+
+    # 1. Unbalanced one-sided shift: 20/200 genes up 4x on left half (+30% total library)
+    left = coords[:, 0] < 25.0
+    r_unbal = np.full((N, G), 1.5, dtype=np.float64)
+    r_unbal[left, :20] = 6.0
+    rs_u = find_svgs(dec, sp.csr_matrix(rng.poisson(r_unbal).astype(np.float32)), seed=0)
+    assert rs_u.exposure_mode in ("eb_ivw", "eb_ivw_stream")
+    assert int(np.sum(rs_u.qvals[:20] < 0.05)) == 20
+    assert int(np.sum(rs_u.qvals[20:] < 0.05)) <= 3, f"Unbalanced S4 null inflated: {int(np.sum(rs_u.qvals[20:] < 0.05))}/180"
+
+    # 2. Balanced 60%-marker 4-quadrant tissue: 45% off-quadrant down, 40% constant, 15% up
+    quad = (coords[:, 0] >= 25.0).astype(int) + 2 * (coords[:, 1] >= 25.0).astype(int)
+    r_bal = np.full((N, G), 1.0, dtype=np.float64)
+    for k in range(4):
+        r_bal[quad == k, k * 30 : (k + 1) * 30] = 3.0
+    rs_b = find_svgs(dec, sp.csr_matrix(rng.poisson(r_bal * rng.uniform(0.5, 2.0, (N, 1))).astype(np.float32)), seed=0)
+    assert int(np.sum(rs_b.qvals[:120] < 0.05)) == 120
+    assert int(np.sum(rs_b.qvals[120:] < 0.05)) <= 4, f"Balanced 60% null inflated: {int(np.sum(rs_b.qvals[120:] < 0.05))}/80"
+
+
+def test_v080_rc2_domains_torn_tma_frags_k25_and_skewed_depth_null():
+    """Verify v0.8.0 RC2 domains: torn tissue, 6-core TMA, >=32-cell noise fragments, K=25, and 20g skewed depth null."""
+    from sklearn.metrics import adjusted_rand_score
+
+    rng = np.random.default_rng(8003)
+
+    # 1. Torn 2-domain tissue (gap of 500): must share labels across gap (K=2, ARI=1.0, fit==transform=1.0)
+    gx, gy = np.meshgrid(np.arange(20, dtype=float), np.arange(20, dtype=float))
+    c_half = np.column_stack([gx.ravel(), gy.ravel()])
+    c_torn = np.vstack([c_half, c_half + np.array([500.0, 0.0])])
+    yt_torn = np.concatenate([(c_half[:, 1] >= 10).astype(int), (c_half[:, 1] >= 10).astype(int)])
+    rt = np.full((len(c_torn), 50), 0.8)
+    rt[yt_torn == 0, :12] = 4.5
+    rt[yt_torn == 1, 12:24] = 4.5
+    X_torn = sp.csr_matrix(rng.poisson(rt).astype(np.float32))
+    mt = SOLSTICE(device="cpu", seed=0)
+    rdt = mt.fit(X_torn, c_torn, n_domains=None)
+    trt = mt.transform(X_torn, c_torn)
+    assert rdt.n_domains == 2
+    assert adjusted_rand_score(yt_torn, rdt.domains) > 0.98
+    assert float(np.mean(rdt.domains == trt.domains)) == 1.0
+
+    # 2. 6-core microarray with 3 shared domain types: must recover K=3 across all 6 cores
+    cs, ys = [], []
+    for ci in range(6):
+        ox, oy = (ci % 3) * 300.0, (ci // 3) * 300.0
+        g1, g2 = np.meshgrid(np.arange(12, dtype=float), np.arange(12, dtype=float))
+        cs.append(np.column_stack([ox + g1.ravel(), oy + g2.ravel()]))
+        ys.append(np.where(g2.ravel() < 4, 0, np.where(g2.ravel() < 8, 1, 2)))
+    c_tma = np.vstack(cs)
+    y_tma = np.concatenate(ys)
+    rt_m = np.full((len(c_tma), 50), 0.8)
+    for k in range(3):
+        rt_m[y_tma == k, k * 10 : (k + 1) * 10] = 4.5
+    X_tma = sp.csr_matrix(rng.poisson(rt_m).astype(np.float32))
+    mm = SOLSTICE(device="cpu", seed=0)
+    rdm = mm.fit(X_tma, c_tma, n_domains=None)
+    assert rdm.n_domains == 3
+    assert adjusted_rand_score(y_tma, rdm.domains) > 0.98
+
+    # 3. Structureless Poisson noise in >=32-cell fragments (2x400 and 20x35) MUST return K=1
+    for nf, sz in [(2, 400), (20, 35)]:
+        cfl, xfl = [], []
+        for bi in range(nf):
+            ox, oy = (bi % 5) * 200.0, (bi // 5) * 200.0
+            cfl.append(np.column_stack([ox + rng.uniform(0, 10, sz), oy + rng.uniform(0, 10, sz)]))
+            xfl.append(rng.poisson(2.0, (sz, 40)))
+        mf = SOLSTICE(device="cpu", seed=0)
+        rdf = mf.fit(sp.csr_matrix(np.vstack(xfl).astype(np.float32)), np.vstack(cfl), n_domains=None)
+        assert rdf.n_domains == 1
+
+    # 4. 25-domain block tissue must resolve K=25 at ARI >= 0.95 (guards against early auto-K cutoff)
+    n_cell = 25 * 144
+    s_grid = 60
+    g5x, g5y = np.meshgrid(np.arange(s_grid, dtype=float), np.arange(s_grid, dtype=float))
+    c25 = np.column_stack([g5x.ravel(), g5y.ravel()])
+    y25 = np.minimum((c25[:, 0] / 12.0).astype(int), 4) * 5 + np.minimum((c25[:, 1] / 12.0).astype(int), 4)
+    rt25 = np.full((n_cell, 160), 0.4)
+    for k in range(25):
+        rt25[y25 == k, k * 6 : (k + 1) * 6] = 4.5
+    X25 = sp.csr_matrix(rng.poisson(rt25).astype(np.float32))
+    rd25 = SOLSTICE(device="cpu", seed=0).fit(X25, c25, n_domains=None)
+    assert rd25.n_domains == 25 and adjusted_rand_score(y25, rd25.domains) >= 0.95
+
+    # 5. Skewed 20-gene 10x depth gradient null: linear count cross-fit null gate keeps K=1
+    gsk_x, gsk_y = np.meshgrid(np.arange(80, dtype=float), np.arange(80, dtype=float))
+    c_sk = np.column_stack([gsk_x.ravel(), gsk_y.ravel()]) + rng.uniform(-0.1, 0.1, (6400, 2))
+    dep_sk = 100.0 + 900.0 * (c_sk[:, 0] / 80.0)
+    p20 = rng.dirichlet(np.full(20, 0.3))
+    X_sk = sp.csr_matrix(rng.poisson(dep_sk[:, None] * p20[None, :]).astype(np.float32))
+    rd_sk = SOLSTICE(device="cpu", seed=0).fit(X_sk, c_sk, n_domains=None)
+    assert rd_sk.n_domains == 1
+
+
+def test_v080_r1_vspec_variance_parity_and_smooth_grf_calibration():
+    """Verify full-N Parseval V_spec excess variance is non-negative, vanishes on white noise,
+    matches direct shell-sum parity, and keeps smooth Matern-3/2 GRF nulls at 0 q<0.05."""
+    from scipy.fft import rfftn, irfftn
+    from solstice.ccc import _SingleSampleREMLSPDE
+
+    rng = np.random.default_rng(101)
+    side = 40
+    N = side * side
+    coords = _jittered_grid(side, side, 10.0, rng)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    eng = _SingleSampleREMLSPDE(coords, h0=dec.h0, L_omega=dec.L_omega, seed=0)
+
+    # Smooth Matern-3/2 fields (ell = 40 = 4*h0)
+    pad = 128
+    fx = np.fft.fftfreq(pad, 10.0) * 2.0 * np.pi
+    fy = np.fft.rfftfreq(pad, 10.0) * 2.0 * np.pi
+    kx, ky = np.meshgrid(fx, fy, indexing="ij")
+    amp = np.sqrt((3.0 / 40.0 ** 2 + kx * kx + ky * ky) ** (-2.5))
+    amp /= np.sqrt(np.sum(amp * amp))
+    G = 40
+    X = np.empty((N, G), dtype=np.float64)
+    for g in range(G):
+        f = irfftn(rfftn(rng.standard_normal((pad, pad))) * amp, s=(pad, pad))[:side, :side].ravel()
+        X[:, g] = (f - f.mean()) / max(f.std(), 1e-12) + 0.3 * rng.standard_normal(N)
+
+    z = X[:, 0]
+    E_smooth = X[:, 1:6]
+    E_white = rng.standard_normal((N, 5))
+    pz_out = []
+    vs_smooth = eng.spec_var_batch(z, E_smooth, pz_out=pz_out)
+    vs_white = eng.spec_var_batch(z, E_white)
+    # Exact shell-sum parity
+    phi_s = eng.spec_excess_phi(E_smooth)
+    assert np.allclose(vs_smooth, phi_s @ pz_out[0], rtol=1e-12, atol=1e-12)
+    assert np.all(vs_smooth >= 0.0) and np.all(vs_white >= 0.0)
+    assert float(np.median(vs_smooth)) > 5.0 * max(float(np.median(vs_white)), 1e-12)
+    # Row-permutation invariance of V_spec
+    rp = rng.permutation(N)
+    eng_r = _SingleSampleREMLSPDE(coords[rp], h0=dec.h0, L_omega=dec.L_omega, seed=0)
+    vs_r = eng_r.spec_var_batch(z[rp], E_smooth[rp])
+    assert np.allclose(vs_smooth, vs_r, rtol=1e-10, atol=1e-10)
+
+    # Smooth-GRF null calibration across 15 independent pairs
+    pairs = [(2 * k, 2 * k + 1, None) for k in range(15)]
+    dom = (coords[:, 0] > np.median(coords[:, 0])).astype(np.int64)
+    tab = find_signaling(dec, X, dom, pairs, prior_free=True, include_nonlinear=False, discover_downstream_program=False, seed=0).table
+    assert int(np.sum(tab["q_val"] < 0.05)) == 0, f"Smooth GRF null inflated: {int(np.sum(tab['q_val'] < 0.05))}/15"
+    assert int(np.sum(tab["spec_coloc_q_val"] < 0.05)) == 0
+
+
+def test_v080_ccc_row_shuffle_invariance_1e12():
+    """Verify v0.8.0 causal p_val, coloc_p_val, spec_coloc_score, and spec_coloc_p_val
+    are invariant to arbitrary row permutation to < 1e-12."""
+    rng = np.random.default_rng(202)
+    coords = _jittered_grid(20, 20, 10.0, rng)
+    N, G = len(coords), 48
+    X = rng.poisson(2.5, size=(N, G)).astype(np.float64)
+    rs = np.maximum(X.sum(axis=1, keepdims=True), 1.0)
+    X_log = np.log1p(X * (1e4 / rs))
+    dom = (coords[:, 0] > np.median(coords[:, 0])).astype(np.int64)
+    pairs = [(0, 1, None), (2, 3, None), (4, 5, None)]
+
+    dec0 = SpatialComplex(coords, device="cpu", seed=0)
+    tb0 = find_signaling(dec0, X_log, dom, pairs, prior_free=True, include_nonlinear=True, discover_downstream_program=True, seed=0).table
+
+    rp = rng.permutation(N)
+    dec1 = SpatialComplex(coords[rp], device="cpu", seed=0)
+    tb1 = find_signaling(dec1, X_log[rp], dom[rp], pairs, prior_free=True, include_nonlinear=True, discover_downstream_program=True, seed=0).table
+
+    for col in ("p_val", "coloc_p_val", "spec_coloc_score", "spec_coloc_p_val"):
+        diff = float(np.max(np.abs(tb0[col].to_numpy() - tb1[col].to_numpy())))
+        assert diff < 1e-12, f"Row-shuffle drift on {col}: {diff:.3e}"
+
+
+def test_v080_w_het_shift_and_scale_invariance():
+    """Verify v0.8.0 shift- and per-gene-scale-invariant within-domain variance-fraction w_het is invariant to additive receptor shift and global scaling,
+    and smooth (no cliff) across near-constant R = 2.4 + sigma * z."""
+    rng = np.random.default_rng(303)
+    coords = _jittered_grid(18, 18, 10.0, rng)
+    N, G = len(coords), 32
+    X = rng.normal(2.0, 0.8, size=(N, G))
+    z_r = rng.normal(0.0, 1.0, size=N)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    dom = (coords[:, 0] > np.median(coords[:, 0])).astype(np.int64)
+    pairs = [(0, 1, [2, 3, 4])]
+
+    # Shift invariance on R (constant additive offset) and global scale invariance on X
+    w_base = float(find_signaling(dec, X, dom, pairs, prior_free=False, include_nonlinear=False, seed=0).table.loc[0, "w_het"])
+    X_shift = X.copy()
+    X_shift[:, 1] += 17.5
+    w_shift = float(find_signaling(dec, X_shift, dom, pairs, prior_free=False, include_nonlinear=False, seed=0).table.loc[0, "w_het"])
+    w_scale = float(find_signaling(dec, 5.0 * X, dom, pairs, prior_free=False, include_nonlinear=False, seed=0).table.loc[0, "w_het"])
+    X_rscale = X.copy()
+    X_rscale[:, 1] *= 0.1
+    w_rscale = float(find_signaling(dec, X_rscale, dom, pairs, prior_free=False, include_nonlinear=False, seed=0).table.loc[0, "w_het"])
+    assert abs(w_base - w_shift) < 1e-12, f"w_het not shift-invariant: {w_base} vs {w_shift}"
+    assert abs(w_base - w_scale) < 1e-12, f"w_het not global-scale-invariant: {w_base} vs {w_scale}"
+    assert abs(w_base - w_rscale) < 1e-12, f"w_het not per-gene-scale-invariant: {w_base} vs {w_rscale}"
+
+    # Monotone smoothness for a domain-constitutive receptor R = 2.4 * I(dom==1) + sigma * z
+    ws = []
+    for sig in (0.0, 0.01, 0.05):
+        Xc = X.copy()
+        Xc[:, 1] = np.where(dom == 1, 2.4, 0.0) + sig * z_r
+        ws.append(float(find_signaling(dec, Xc, dom, pairs, prior_free=False, include_nonlinear=False, seed=0).table.loc[0, "w_het"]))
+    assert ws[0] == 0.0 and ws[1] < 0.05 and ws[0] <= ws[1] <= ws[2] < w_base, f"Unexpected near-constant w_het: {ws} vs {w_base}"
+
+
+def test_v080_coloc_m1_woodbury_psd_offdiagonal_and_e6b_7forms():
+    """Verify exact matrix-free 2x2 Woodbury deletion parity (< 1e-13), OffDiagonal exposure-null
+    annihilator, 7/7 unified E6b count recovery, and role-swap symmetry of M1."""
+    from solstice.coloc_m1 import exposure_annihilator, recover_exact_counts, compute_specific_coloc
+    from solstice.ccc import _MultiSampleREMLFFT, _spatial_poly_basis, multiscale_density_basis, _canonical_lex_order
+
+    rng = np.random.default_rng(404)
+    # 1. Exact OffDiagonal + rank-r (< G) guaranteed-PSD 2x2 Woodbury deletion parity
+    N, G, r = 32, 20, 6
+    e = rng.uniform(1.0, 6.0, N)
+    q = np.sqrt(e) / np.sqrt(e.sum())
+    d_inv = 1.0 / np.sqrt(e)
+    X = rng.normal(size=(N, G))
+    A = X * d_inv[:, None]
+    A -= np.outer(q, q @ A)
+    A /= np.linalg.norm(A, axis=0)
+    Uf, sf, Vtf = np.linalg.svd(A, full_matrices=False)
+    Ur, sr, Vr = Uf[:, :r], sf[:r], Vtf[:r, :].T
+    Ar = (Ur * sr) @ Vr.T
+    v = 1.0 + (G - 3.0) / (N - 1.0)
+    lt = (G - float(np.sum(sr * sr))) / (N - 1 - r)
+
+    K = rng.normal(size=(N, N))
+    K = 0.5 * (K + K.T)
+    np.fill_diagonal(K, 0.0)
+    ao = exposure_annihilator(q, K @ q)
+    W = K + np.diag(2.0 * q * ao) - np.outer(ao, q) - np.outer(q, ao)
+    assert np.allclose(W, W.T, atol=1e-13)
+    assert np.max(np.abs(np.diag(W))) < 1e-13
+    assert np.linalg.norm(W @ q) < 1e-13
+
+    i, j = 2, 7
+    Y = A[:, [i, j]]
+    Yr = Ar[:, [i, j]]
+    A_del = Ar @ Ar.T - Yr @ Yr.T + lt * (np.eye(N) - Ur @ Ur.T)
+    assert np.min(np.linalg.eigvalsh(A_del)) >= -1e-13
+    P_ex = np.linalg.inv(np.eye(N) + A_del / v)
+    B_ex = P_ex @ W @ P_ex
+    dd_ex = np.diag(B_ex)
+    ae = exposure_annihilator(q, -dd_ex * q)
+    Bk_ex = B_ex @ Y + (2.0 * q * ae - dd_ex)[:, None] * Y - np.outer(q, ae @ Y) - np.outer(ae, q @ Y)
+
+    alpha = v / (v + lt)
+    wr = (sr * sr - lt) / (v + sr * sr)
+    pe = v / (v + sr * sr)
+    apP = lambda Z: alpha * (Z - Ur @ (wr[:, None] * (Ur.T @ Z)))
+    WU = W @ Ur
+    db = alpha ** 2 * (-2.0 * np.sum((Ur * wr) * WU, 1) + np.sum((Ur * wr) * (Ur @ (Ur.T @ WU * wr).T), 1))
+    Urc = Ur @ ((pe * sr)[:, None] * Vr[[i, j]].T)
+    Zrc = apP(W @ Urc)
+    Zqc = apP(W @ apP(Y))
+    M2 = np.linalg.inv(v * np.eye(2) - Yr.T @ Urc)
+    V2 = Urc @ M2
+    C2 = 0.5 * (Yr.T @ Zrc + Zrc.T @ Yr)
+    dd_mf = db + np.sum(V2 * (2.0 * Zrc + V2 @ C2), 1)
+    am = exposure_annihilator(q, -dd_mf * q)
+    g2 = M2 @ (Urc.T @ Y)
+    raw = Zqc + Zrc @ g2 + V2 @ (Yr.T @ Zqc + C2 @ g2)
+    Bk_mf = raw + (2.0 * q * am - dd_mf)[:, None] * Y - np.outer(q, am @ Y) - np.outer(am, q @ Y)
+    assert np.max(np.abs(Bk_ex - Bk_mf)) < 1e-13
+
+    # 2. Unified 7/7 E6b recovery + binary/negative rejection
+    C0 = sp.csr_matrix(rng.poisson(1.5, size=(300, 60)).astype(np.int32))
+    rs = np.maximum(np.asarray(C0.sum(1)).ravel(), 1.0)
+    med = float(np.median(rs))
+    cp10 = (sp.diags(1e4 / rs) @ C0).toarray()
+    for fm in (
+        C0,
+        C0.astype(np.float32),
+        sp.csr_matrix(cp10.astype(np.float32)),
+        (sp.diags(med / rs) @ C0).astype(np.float32),
+        sp.csr_matrix(np.log1p(cp10).astype(np.float32)),
+        sp.csr_matrix(np.log2(1.0 + cp10).astype(np.float32)),
+        sp.csr_matrix(np.log10(1.0 + cp10).astype(np.float32)),
+    ):
+        cr, _ = recover_exact_counts(fm)
+        assert cr is not None and (cr - C0.astype(np.float32)).nnz == 0
+    Xb = C0.copy().astype(np.float32)
+    Xb.data[:] = 1.0
+    assert recover_exact_counts(Xb)[0] is None
+    assert recover_exact_counts(C0.toarray().astype(np.float64) - 1.0)[0] is None
+
+    # 3. Role-swap symmetry of compute_specific_coloc
+    coords = _jittered_grid(14, 14, 10.0, rng)
+    Xc = sp.csr_matrix(rng.poisson(2.0, size=(len(coords), 36)).astype(np.float32))
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    Wg = np.hstack([np.ones((len(coords), 1)), _spatial_poly_basis(dec), multiscale_density_basis(coords, dec)])
+    reml = _MultiSampleREMLFFT(dec, W_geo=Wg, seed=0)
+    fids = np.empty(len(coords), dtype=np.int64)
+    fids[_canonical_lex_order(coords)] = np.random.default_rng(42).integers(0, 3, len(coords))
+    ps = np.array([[0, 1], [2, 3]])
+    sf, pf, _, _ = compute_specific_coloc(dec, Xc, ps, reml, fids, Wg, seed=0)
+    sr_, pr_, _, _ = compute_specific_coloc(dec, Xc, ps[:, ::-1], reml, fids, Wg, seed=0)
+    assert np.max(np.abs(sf - sr_)) < 1e-13 and np.max(np.abs(pf - pr_)) < 1e-13
+
+
+def test_v080_svg_singleton_nnz1_guard():
+    """Verify mathematically degenerate singleton/anti-singleton genes (< 2 spots strictly above min
+    or < 2 strictly below max) are excluded identically to all-zero genes in both count and continuous
+    SVG paths, while all-nonzero expressed genes and weak focal clusters remain unaffected."""
+    from solstice import find_svgs
+
+    rng = np.random.default_rng(505)
+    coords = _jittered_grid(20, 20, 10.0, rng)
+    N = len(coords)
+    X = rng.poisson(2.0, size=(N, 12)).astype(np.float64)
+    X[:, 0] = 0.0                    # all-zero reference
+    X[:, 1] = 0.0; X[17, 1] = 1.0    # single UMI singleton (nnz == 1)
+    X[:, 2] = 0.0; X[17, 2] = 9.0    # single-spot spike (nnz == 1, high count)
+    X[:, 3] = 5.0; X[17, 3] = 0.0    # anti-singleton (399 copies of 5, 1 copy of 0)
+    X[:, 4] = rng.poisson(10.0, size=N).astype(np.float64) + 1.0  # all-nonzero (nnz == N, variable)
+    disk = np.hypot(coords[:, 0] - 100.0, coords[:, 1] - 100.0) < 35.0
+    X[disk, 4] += 15.0               # strong true SVG on an all-nonzero gene (like MALAT1)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+
+    # Count model path
+    tb_c = find_svgs(dec, sp.csr_matrix(X), seed=0).table
+    p_zero = float(tb_c.loc[0, "p_val"])
+    for j in (1, 2, 3):
+        assert float(tb_c.loc[j, "p_global"]) == 1.0
+        assert float(tb_c.loc[j, "p_val"]) == p_zero
+    assert float(tb_c.loc[4, "q_val"]) < 0.01
+
+    # Continuous / log1p (depth-model off) path
+    Xc = X.copy()
+    Xc[:, 5:] = rng.standard_normal((N, 7))
+    Xc[:, 0] = 0.0
+    Xc[:, 1] = -1.0; Xc[17, 1] = 8.0
+    Xc[:, 3] = 4.0; Xc[17, 3] = -2.0
+    tb_f = find_svgs(dec, Xc, seed=0).table
+    pf_zero = float(tb_f.loc[0, "p_val"])
+    for j in (1, 3):
+        assert float(tb_f.loc[j, "p_global"]) == 1.0
+        assert float(tb_f.loc[j, "p_val"]) == pf_zero
+
+
+def test_v080_ccc_table_column_order_backcompat():
+    """Verify CCCResult.table preserves exact v0.7.3 column order at indices 0..14,
+    appends spec_coloc_{score,p_val,q_val} at [-3:], and matches identically between
+    empty, targeted, untargeted, and mixed calls."""
+    v073_cols = [
+        "pair", "ligand", "receptor", "p_val", "coloc_p_val", "t_stat", "effect_r",
+        "length_scale", "length_scale_h0", "signaling_mode", "w_het", "born_t", "born_p",
+        "q_val", "coloc_q_val",
+    ]
+    spec_cols = ["spec_coloc_score", "spec_coloc_p_val", "spec_coloc_q_val"]
+    rng = np.random.default_rng(606)
+    coords = _jittered_grid(14, 14, 10.0, rng)
+    X = rng.poisson(2.0, size=(len(coords), 24)).astype(np.float64)
+    dom = (coords[:, 0] > np.median(coords[:, 0])).astype(np.int64)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+
+    r_empty = find_signaling(dec, X, dom, [], prior_free=True, include_nonlinear=False, seed=0)
+    r_targ = find_signaling(dec, X, dom, [(0, 1, [2, 3])], prior_free=False, include_nonlinear=False, seed=0)
+    r_unt = find_signaling(dec, X, dom, [(0, 1, None), (4, 5, None)], prior_free=True, include_nonlinear=False, seed=0)
+    r_mix = find_signaling(dec, X, dom, [(0, 1, [2, 3]), (4, 5, None)], prior_free=True, include_nonlinear=False, seed=0)
+
+    expected = v073_cols + spec_cols
+    for res in (r_empty, r_targ, r_unt, r_mix):
+        cols = list(res.table.columns)
+        assert cols == expected, f"Column order mismatch: {cols}"
+        assert cols[:15] == v073_cols
+        assert cols[-3:] == spec_cols
+    assert list(r_empty.table.columns) == list(r_unt.table.columns)
+    assert np.all(np.isnan(r_targ.table[spec_cols].to_numpy()))
+    assert np.all(np.isfinite(r_unt.table[spec_cols].to_numpy()))
+
+def test_v080_transform_anndata_count_mode_rejects_negative_and_warns_continuous():
+    """Verify transform_anndata() raises ValueError on negative z-scored data and warns on unrecoverable continuous data when fit in count mode."""
+    import warnings
+    ad = pytest.importorskip("anndata")
+
+    rng = np.random.default_rng(8011)
+    gx, gy = np.meshgrid(np.arange(15, dtype=float), np.arange(15, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    X_int = sp.csr_matrix(rng.poisson(3.0, size=(len(coords), 40)).astype(np.float32))
+    gnames = [f"G{i}" for i in range(40)]
+    a_fit = ad.AnnData(X=X_int.copy(), obsm={"spatial": coords.copy()})
+    a_fit.var_names = gnames
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit_anndata(a_fit, n_domains=2, run_svgs=False)
+    assert m._anndata_count_model_ is True
+
+    Xd = X_int.toarray().astype(np.float64)
+    X_z = ((Xd - Xd.mean(0)) / np.maximum(Xd.std(0), 1e-8)).astype(np.float32)
+    a_neg = ad.AnnData(X=X_z, obsm={"spatial": coords.copy()})
+    a_neg.var_names = gnames
+    with pytest.raises(ValueError, match="negative values"):
+        m.transform_anndata(a_neg)
+
+    X_pos_cont = rng.gamma(2.0, 1.5, size=(len(coords), 40)).astype(np.float32)
+    a_cont = ad.AnnData(X=X_pos_cont, obsm={"spatial": coords.copy()})
+    a_cont.var_names = gnames
+    with warnings.catch_warnings(record=True) as ws:
+        warnings.simplefilter("always")
+        m.transform_anndata(a_cont)
+    assert any("could not resolve" in str(w.message) for w in ws)
+
+    # NaN in count mode must raise ValueError
+    X_nan = X_pos_cont.copy()
+    X_nan[0, 0] = np.nan
+    a_nan = ad.AnnData(X=X_nan, obsm={"spatial": coords.copy()})
+    a_nan.var_names = gnames
+    with pytest.raises(ValueError, match="non-finite"):
+        m.transform_anndata(a_nan)
+
+    # Binary-fit -> valid binary-new transform_anndata() must emit ZERO warnings
+    X_bin = sp.csr_matrix((rng.random((len(coords), 40)) < 0.3).astype(np.float32))
+    a_b1 = ad.AnnData(X=X_bin.copy(), obsm={"spatial": coords.copy()})
+    a_b1.var_names = gnames
+    mb = SOLSTICE(device="cpu", seed=0)
+    mb.fit_anndata(a_b1, n_domains=2, run_svgs=False)
+    assert mb.domain_model_._binary_model_pg is not None
+    with warnings.catch_warnings(record=True) as w_bin_tr:
+        warnings.simplefilter("always")
+        mb.transform_anndata(a_b1.copy())
+    assert len(w_bin_tr) == 0, f"Unexpected warnings on binary transform_anndata: {[str(w.message) for w in w_bin_tr]}"
