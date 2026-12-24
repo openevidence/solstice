@@ -2,6 +2,22 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.12.0 (2026-12-24)
+
+### Added
+- **Exact tile-null Welch periodic SVG test (`src/solstice/tilenull.py`):** Replaces the isotropic periodic null approximation with exact tile-weighted eigenvalues and a saddlepoint tail (3-node Gauss quadrature above 32 tiles, 24 leading frequencies), cutting uneven-packing periodic false calls from 167 / 14 / 298 (8.2× / 4.0× / 25× density steps) to **0 / 1 / 0** of 1,500 genes, cutting Slide-seqV2 39k null p < 0.05 from 134 to **44** (0 q < 0.05), and cutting 1M × 60 SVG host RAM from **57.2 → 38.2 GB** (303.3 → 293.8 s).
+- **Twin-calibrated automatic domain count (`src/solstice/resolution.py`):** Replaces the Gini/Kneedle heuristic cliff with same-cell split-gain calibration against adaptive spatial twins (up to 64 twins, split by `CLEAR` into flat vs. graded paths; 14/15 open slides take graded; fixed internal stream -> 0 user-seed flips). Cuts DLPFC-7 auto-K |dK| from 3.57 to **1.71** (median ARI 0.4773 → 0.5399, +6.3 pp; mean 0.4962 → 0.5123), Open-15 auto-K |dK| 2.27 → **1.60** (context: constant K = 6 scores 1.27; PAS 0.0136 → **0.0092**), 3× half-thinned `dlpfc_151672` |dK| **6 → 0** (ARI **0.6245 → 0.7408**), and 2× copy count drift **2.20 → 0.20** (max 6 → 1).
+- **Matched-place multi-section efficiency scaling (`src/solstice/sections.py`):** Separates per-section gene capture efficiency from anatomical composition differences (accepting both sparse CSR and dense NumPy count arrays) while leaving single-section fits bit-identical. Lifts unequal-layer multi-section ARI under strong gene-wise batch (log-sd 0.5) from **0.228 → 0.941** fixed-K (+71.3 pp) and **0.480 → 0.941** auto-K (+46.1 pp), with all 8 multi-section regimes at 0.940–1.000 ARI.
+- **All-site exact spatial scales (`src/solstice/canonical.py`, `src/solstice/geometry.py`):** Computes median nearest-neighbor spacing (`h0`) and 95th-percentile void support (`r_char`) across every distinct physical site with zero random subsampling.
+
+### Changed
+- **Unclipped binary depth residuals & equal-depth guard (`src/solstice/svg.py`):** Uses unclipped `DepthCurves.residual()` for binary 0/1 SVG residuals (retaining `[0, 1]` clipping solely for the Bernoulli variance model), cutting mixed-size binary depth false SVGs from **11/90 runs (20 genes) → 0/90 runs (0/45,000 genes)**. Handles singular collinear depth profiles in `_variance_shares` cleanly, holding equal-depth nulls at **0/10** counts and **0/10** binary.
+- **Code hygiene & CPU CI guard (`src/solstice/domains.py`, `src/solstice/svg.py`, `tests/test_solstice.py`):** Removed 5 unused legacy helpers and guarded the CUDA fast-path test with `pytest.importorskip("torch")` so pure-CPU CI without PyTorch passes cleanly (105 passed, 2 skipped, 0 failed).
+
+### Honest Tradeoffs & Open Constants (v0.12.0 vs. v0.11.0)
+- **Paired tradeoffs:** Open-15 fixed-K mean ARI holds 0.6365 → 0.6360 (14/15 slides bit-identical; `osmFISH` shifts -0.0075; Imaging-8 mean 0.6991 → 0.6982); all-15 auto-K median shifts 0.6101 → 0.5922 with per-slide auto-K losses on `baristaseq_s3` (0.707 → 0.534, under-split K = 7 → 4 vs. true 6), `dlpfc_151508` (0.425 → 0.325), `sdm_starmap_by3_1k` (0.621 → 0.558), `dlpfc_151676` (0.569 → 0.540), and `sdm_osmfish_ssc` (0.607 → 0.592, K = 9 → 6 vs. true 11). Many small same-layer sections dip (100×400: 0.948 → 0.931 batch sd 0.3, 0.949 → 0.939 no batch; 300×225: 0.914 → 0.882) due to comparing sections on one shared origin rather than per-section means; torn `20×49` with `sample_key` dips slightly (0.822 → 0.789 / 0.780 → 0.734). Open-15 fixed-K GPU wall shifts 119.1 → 132.9 s (+3.2% excluding one fast 80.6 s v0.11.0 seed), DLPFC-4 SVG mean wall shifts 49.7 → 54.4 s (+9.5%), count depth SVGs shift 0/90 → 1/90, `1M × 60` mild compositional shift calls 37/50 null genes (vs. 36/50), `bz14` SVG CPU/GPU differs on 1 tie (`Cdh13`), and carried SVG null limits persist (shuffled `dlpfc_151672`: 251 false focal genes across 14/15 runs; shallow-filtered shuffled `dlpfc_151508`: 20 genes; 5-seed flips 6.3–20.9%).
+- **Open constant cliffs (21 tracked; up from 20 after retiring Gini/Kneedle and adding `READ_RANGE` + `FOREST`):** 2 in `ccc.py`, 13 in `domains.py`, 2 in `resolution.py`, and 4 in `svg.py` (with `CLEAR`, `MAX_TWINS`, and all 6 `sections.py` constants documented alongside).
+
 ## v0.11.0 (2026-12-23)
 
 ### Added

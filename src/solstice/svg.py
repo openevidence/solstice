@@ -20,8 +20,6 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
-from scipy.ndimage import uniform_filter
-from scipy.special import gammaincc
 from scipy.stats import gamma, norm, rankdata
 try:
     import torch as _torch
@@ -44,6 +42,7 @@ from .canonical import (
 )
 from .depth import DepthCurves
 from .geometry import SpatialComplex, NyquistGrid
+from .tilenull import TileNull
 
 
 @dataclass
@@ -163,14 +162,6 @@ def _sparse_rin_col(col_csc: sp.csc_matrix, N: int) -> np.ndarray:
         rk_nz = np.where(data > 0.0, rk_nz + n_zero, rk_nz)
         ri[idx] = norm.ppf((rk_nz - 0.375) / (N + 0.25))
     return (ri - float(np.mean(ri))) / max(float(np.std(ri)), 1.0)
-
-
-def _sidak_from_min_p(p1: float, n_modes: int) -> float:
-    lam = float(n_modes) * float(np.clip(p1, 1e-300, 1.0))
-    pc = float(-np.expm1(-lam)) if lam < 1e-2 else float(1.0 - np.exp(-min(lam, 700.0)))
-    return float(np.clip(pc, 1e-300, 1.0 - 1e-4))
-
-
 
 
 def _estimate_eb_ivw_exposure(
@@ -762,7 +753,6 @@ def find_svgs(
         NyquistGrid(dec.coords[idx_s], float(dec.h0_per_sample[s_i]), float(dec.L_omega_per_sample[s_i]))
         for s_i, idx_s in enumerate(dec.sample_indices)
     ]
-    n_tot_p = 2 * n_half
     whittle_specs = []
     for s_i, (gr, idx_s) in enumerate(zip(grids, dec.sample_indices)):
         kn = np.sqrt(gr.k2)
@@ -770,46 +760,31 @@ def find_svgs(
         k_hi_s = min(0.45 / gr.h0, 0.90 * k_nyq_s)
         # k_hi_s <= 0.90 * k_nyq_s strictly excludes DC (kn=0) and Nyquist real modes (kn>=k_nyq_s)
         kv_c = (kn > 1.0 / (gr.L_omega + 1e-8)) & (kn <= k_hi_s) & gr.unique_mask & (~gr.real_mask)
-        nm_c = int(np.sum(kv_c))
-        Z_both_s = np.hstack([Z_p1[idx_s], Z_p2[idx_s]])
-        if use_count_model and lib_raw is not None:
-            w_lib_s = np.sqrt(np.maximum(lib_raw[idx_s], 0.0))
-            w_rms = float(np.sqrt(np.mean(w_lib_s * w_lib_s)))
-            if w_rms > 1e-12:
-                Z_both_s = Z_both_s * (w_lib_s / w_rms)[:, None]
-        P_batch = gr.power_spectrum_batch(Z_both_s, device=dec.device)
-        P_null = np.mean(P_batch, axis=0)
-        P_null_sq = np.sum(P_batch * P_batch, axis=0) if gr.use_welch else None
-        k_bins = np.linspace(0.0, min(0.5 / gr.h0, k_nyq_s), 40)
-        P_rad = np.maximum(uniform_filter(P_null, size=3, mode="nearest"), 1e-12)
+        if lib_raw is not None:
+            ln = lib_raw[idx_s] / max(float(np.mean(lib_raw[idx_s])), 1e-300)
+            prof = [ln, ln * ln]
+        elif use_binary_model:
+            ln = row_s1[idx_s] / max(float(np.mean(row_s1[idx_s])), 1e-300)
+            prof = [np.ones(len(idx_s)), ln]
+        else:
+            prof = [np.ones(len(idx_s))]
+        basis = np.stack([v / max(float(np.mean(v)), 1e-300) for v in prof], axis=1)
+        whittle_specs.append((gr, idx_s, kv_c, int(np.sum(kv_c)), TileNull(gr, kv_c, prof, device=dec.device), basis))
 
-        alpha_c = None
-        if gr.use_welch and P_null_sq is not None:
-            P_null_sq /= float(n_tot_p)
-            bessel = float(n_tot_p) / max(float(n_tot_p - 1), 1.0)
-            var_P = np.maximum((P_null_sq - P_null ** 2) * bessel, 1e-24)
-            max_a = max(1.0, 2.0 * len(gr._welch_tiles))
-            if nm_c > 0:
-                a_glob_c = float(np.clip((np.mean(P_null[kv_c]) ** 2) / max(np.mean(var_P[kv_c]), 1e-24), 1.0, max_a))
-                a_grid_c = np.full_like(gr.k2, a_glob_c)
-                for bi in range(len(k_bins) - 1):
-                    mb = kv_c & (kn >= k_bins[bi]) & (kn < k_bins[bi + 1])
-                    if int(np.sum(mb)) >= 16:
-                        a_grid_c[mb] = float(np.clip((np.mean(P_null[mb]) ** 2) / max(np.mean(var_P[mb]), 1e-24), 1.0, max_a))
-                alpha_c = a_grid_c[kv_c]
-        W_tile = None
-        T_hom = 1.0
-        if gr.use_welch:
-            t_mats, _ = gr._get_spread_csr()
-            rows_w = [np.asarray(St.multiply(St).sum(axis=0)).ravel() for St in t_mats if St.nnz > 0]
-            if len(rows_w) >= 2:
-                W_tile = np.vstack(rows_w)
-                if use_count_model and lib_raw is not None:
-                    w_hom = W_tile @ np.maximum(lib_raw[idx_s], 0.0)
-                else:
-                    w_hom = np.sum(W_tile, axis=1)
-                T_hom = float((np.sum(w_hom) ** 2) / max(float(np.sum(w_hom * w_hom)), 1e-18))
-        whittle_specs.append((gr, idx_s, kv_c, nm_c, P_rad, alpha_c, W_tile, T_hom))
+    def _variance_shares(V: np.ndarray, basis: np.ndarray) -> np.ndarray:
+        """Non-negative least-squares shares of each gene's variance profile on the (at most two) depth profiles."""
+        if basis.shape[1] == 1:
+            return np.ones((V.shape[1], 1))
+        g11, g12, g22 = float(basis[:, 0] @ basis[:, 0]), float(basis[:, 0] @ basis[:, 1]), float(basis[:, 1] @ basis[:, 1])
+        r1, r2 = basis[:, 0] @ V, basis[:, 1] @ V
+        det = g11 * g22 - g12 * g12
+        if det <= 1e-12 * g11 * g22:
+            return np.column_stack([np.ones(V.shape[1]), np.zeros(V.shape[1])])
+        c1, c2 = (g22 * r1 - g12 * r2) / det, (g11 * r2 - g12 * r1) / det
+        c1, c2 = np.where(c2 < 0, r1 / g11, c1), np.where(c1 < 0, r2 / g22, c2)
+        c1, c2 = np.maximum(c1, 0.0), np.where(c2 < 0, 0.0, c2)
+        tot = np.maximum(c1 + c2, 1e-300)
+        return np.stack([c1 / tot, c2 / tot], axis=1)
 
     bin_curves = None
     if use_binary_model:
@@ -868,7 +843,7 @@ def find_svgs(
                     Xa = Xs[:, act_idx]
                     if use_binary_model:
                         p_hat_s = bin_curves[s_i].predicted(np.arange(ns), g0 + act_idx)
-                        Us = Xa - p_hat_s
+                        Us = bin_curves[s_i].residual(Xa, np.arange(ns), g0 + act_idx)
                         Us -= np.mean(Us, axis=0, keepdims=True)
                         vb_0 = np.maximum(p_hat_s * (1.0 - p_hat_s), 1e-8)
                         od_b = np.maximum(1.0, np.mean(Us * Us, axis=0) / np.maximum(np.mean(vb_0, axis=0), 1e-8))
@@ -1072,44 +1047,16 @@ def find_svgs(
                 n_sw = len(whittle_specs)
                 ps_mat = np.ones((n_sw, gb), dtype=np.float64)
                 ps_has = np.zeros((n_sw, gb), dtype=bool)
-                for s_w, (gr, idx_s, kv_c, nm_c, P_rad, alpha_c, W_tile, T_hom) in enumerate(whittle_specs):
+                for s_w, (gr, idx_s, kv_c, nm_c, tile_null, basis) in enumerate(whittle_specs):
                     if nm_c == 0:
                         continue
                     act_w = valid_col if ok_by_s is None else (valid_col & (ok_by_s[s_w] > 0.0))
                     act_j = np.flatnonzero(act_w)
                     if len(act_j) == 0:
                         continue
-                    Us_w = U_whit[idx_s][:, act_j]
-                    S_batch = gr.power_spectrum_batch(Us_w, device=dec.device)
-                    Sg_kv = S_batch[:, kv_c] / P_rad[kv_c][None, :]
-                    Sg_kv = Sg_kv / np.maximum(np.mean(Sg_kv, axis=1, keepdims=True), 1e-12)
-                    if gr.use_welch and alpha_c is not None:
-                        if W_tile is not None and T_hom > 1.0:
-                            Wg = W_tile @ (Us_w * Us_w)
-                            Tg = (np.sum(Wg, axis=0) ** 2) / np.maximum(np.sum(Wg * Wg, axis=0), 1e-18)
-                            t_rat = np.minimum(1.0, Tg / T_hom)
-                            a_tile = np.maximum(1.0, alpha_c[None, :] * t_rat[:, None])
-                        else:
-                            a_tile = alpha_c[None, :]
-                        # Exact Choi-Wette (1969) Gamma MLE shape across all frequencies (unit-mean Sg_kv):
-                        # captures intra-tile heteroscedastic broadening identically with zero tail trimming!
-                        s_cw = np.maximum(-np.mean(np.log(np.maximum(Sg_kv, 1e-12)), axis=1), 1e-6)
-                        a_mle = (3.0 - s_cw + np.sqrt((s_cw - 3.0) ** 2 + 24.0 * s_cw)) / (12.0 * s_cw)
-                        a_eff = np.maximum(1.0, np.minimum(a_tile, a_mle[:, None]))
-                        p1_arr = np.min(gammaincc(a_eff, Sg_kv * a_eff), axis=1)
-                    else:
-                        p1_arr = np.exp(-np.minimum(np.max(Sg_kv, axis=1), 700.0))
-                    p1_c = np.clip(p1_arr, 0.0, 1.0)
-                    pw_arr = np.where(
-                        p1_c <= 0.0,
-                        1e-300,
-                        np.where(
-                            p1_c < 1e-7,
-                            np.minimum(1.0, float(nm_c) * p1_c),
-                            -np.expm1(float(nm_c) * np.log1p(-np.minimum(p1_c, 1.0 - 1e-15))),
-                        ),
-                    )
-                    ps_mat[s_w, act_j] = np.clip(pw_arr, 1e-300, 1.0)
+                    S_batch = gr.power_spectrum_batch(U_whit[idx_s][:, act_j], device=dec.device)
+                    share = _variance_shares(V_foc[idx_s][:, act_j], basis)
+                    ps_mat[s_w, act_j] = np.clip(tile_null.min_pvalues(S_batch[:, kv_c], share), 1e-300, 1.0)
                     ps_has[s_w, act_j] = True
                 for j in range(gb):
                     hs = ps_has[:, j]
@@ -1388,32 +1335,18 @@ def find_svgs(
             n_sw = len(whittle_specs)
             ps_mat = np.ones((n_sw, gb), dtype=np.float64)
             ps_has = np.zeros((n_sw, gb), dtype=bool)
-            for s_w, (gr, idx_s, kv_c, nm_c, P_rad, alpha_c, _wt, _th) in enumerate(whittle_specs):
+            for s_w, (gr, idx_s, kv_c, nm_c, tile_null, basis) in enumerate(whittle_specs):
                 if nm_c == 0:
                     continue
                 act_w = valid_col if ok_by_s is None else (valid_col & (ok_by_s[s_w] > 0.0))
                 act_j = np.flatnonzero(act_w)
                 if len(act_j) == 0:
                     continue
-                S_batch = gr.power_spectrum_batch(R_whit[idx_s][:, act_j], device=dec.device)
-                inv_Prad_kv = 1.0 / P_rad[kv_c]
-                Sg_kv = S_batch[:, kv_c] * inv_Prad_kv[None, :]
-                if gr.use_welch and alpha_c is not None:
-                    p1_arr = np.min(gammaincc(alpha_c[None, :], Sg_kv * alpha_c[None, :]), axis=1)
-                else:
-                    s_max_arr = np.max(Sg_kv, axis=1)
-                    p1_arr = np.exp(-np.minimum(s_max_arr, 700.0))
-                p1_c = np.clip(p1_arr, 0.0, 1.0)
-                pw_arr = np.where(
-                    p1_c <= 0.0,
-                    1e-300,
-                    np.where(
-                        p1_c < 1e-7,
-                        np.minimum(1.0, float(nm_c) * p1_c),
-                        -np.expm1(float(nm_c) * np.log1p(-np.minimum(p1_c, 1.0 - 1e-15))),
-                    ),
-                )
-                ps_mat[s_w, act_j] = np.clip(pw_arr, 1e-300, 1.0)
+                R_s = R_whit[idx_s][:, act_j]
+                S_kv = gr.power_spectrum_batch(R_s, device=dec.device)[:, kv_c] / np.maximum(np.mean(R_s * R_s, axis=0), 1e-300)[:, None]
+                share = np.zeros((len(act_j), basis.shape[1]))
+                share[:, 0] = 1.0
+                ps_mat[s_w, act_j] = np.clip(tile_null.min_pvalues(S_kv, share), 1e-300, 1.0)
                 ps_has[s_w, act_j] = True
 
             for j in range(gb):

@@ -25,7 +25,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from scipy.fft import fftfreq, rfftfreq, rfftn
 from scipy.spatial import Delaunay, cKDTree
-from .canonical import canonical_cell_order, canonical_spatial_scales
+from .canonical import canonical_cell_order, _site_scales
 
 try:
     import torch
@@ -508,7 +508,7 @@ def _build_amg_prolongators(K_mat: sp.csr_matrix, max_coarse: int = 2000) -> lis
 def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str, seed: int):
     """Build single-sample 2D, 3D, or anisotropic serial-section 3D DEC geometry."""
     N, ndim = raw_c.shape
-    h0, L_omega, lams = canonical_spatial_scales(raw_c, seed=seed)
+    h0, L_omega, lams, r_char = _site_scales(raw_c)
 
     # Check for anisotropic serial-section 3D stacks (z-gap > 2.2 * h0):
     # Use the exact 3D 1-NN spacing h0 (for any true serial stack with dz > 2.2 * h0_xy,
@@ -527,31 +527,6 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
                 raw_c, uniq_z, z_inv, dzs, h0, r_char_xy
             )
             return edges, elen, star0, star1, vol, surf, h0, L_omega, lams, "serial_section_dec_3d"
-
-    k_char = 5 if ndim == 2 else 7
-    sample_n = min(N, 100_000)
-    tree = cKDTree(raw_c)
-    if N > sample_n:
-        ord_r = canonical_cell_order(raw_c)
-        q_pts = raw_c[ord_r[np.linspace(0, N - 1, sample_n, dtype=np.int64)]]
-    else:
-        q_pts = raw_c
-    dk, _ = tree.query(q_pts, k=min(k_char, N), workers=-1)
-    if np.any(dk[:, -1] <= 0.0):
-        u_c = np.unique(raw_c, axis=0)
-        if len(u_c) >= 2:
-            u_tree = cKDTree(u_c)
-            if len(u_c) > sample_n:
-                ord_u = canonical_cell_order(u_c)
-                u_q = u_c[ord_u[np.linspace(0, len(u_c) - 1, sample_n, dtype=np.int64)]]
-            else:
-                u_q = u_c
-            dku, _ = u_tree.query(u_q, k=min(k_char, len(u_c)), workers=-1)
-            r_char = float(np.percentile(dku[:, -1], 95))
-        else:
-            r_char = max(h0, 1e-8)
-    else:
-        r_char = float(np.percentile(dk[:, -1], 95))
 
     use_delaunay = (
         (operator == "delaunay")

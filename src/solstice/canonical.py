@@ -397,45 +397,34 @@ except Exception:
     _HAS_TORCH = False
 
 
-def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 100_000, seed: int = 0):
-    """Unit-invariant intrinsic d-D spacing h0, tissue diameter L_omega, and uncapped dyadic ladder l_m = 2^m h0.
-
-    Computes exact median 1-NN spacing using full cKDTree queried on min(N, 100_000) uniform cells
-    (eliminating heterogeneous-density patch variance above 200k cells).
-    """
-    c = np.asarray(coords, dtype=np.float64)
-    N = c.shape[0]
-    tree = cKDTree(c)
-    del seed
-    if N > sample_for_h0:
-        ord_c = canonical_cell_order(c)
-        sub = c[ord_c[np.linspace(0, N - 1, sample_for_h0, dtype=np.int64)]]
-        d1, _ = tree.query(sub, k=2, workers=-1)
+def _site_scales(coords: np.ndarray):
+    """Physical spacing and void support using every distinct spatial site."""
+    c = np.unique(np.asarray(coords, dtype=np.float64), axis=0)
+    n, dim = c.shape
+    if n > 1:
+        # Order statistics only; no dense n-by-n distance matrix. The first
+        # result is the point itself. 2d is the size of the axial stencil.
+        ranks = (2, min(2 * dim + 1, n))
+        d = cKDTree(c).query(c, k=ranks, workers=-1)[0]
+        h0 = max(float(np.median(d[:, 0])), 1e-12)
+        r_char = max(float(np.percentile(d[:, 1], 95)), h0)
     else:
-        d1, _ = tree.query(c, k=2, workers=-1)
-    if np.any(d1[:, 1] <= 0.0):
-        # Deduplicate exact co-located sites so stacked/co-located cells never collapse h0 to 1e-8
-        u_c = np.unique(c, axis=0)
-        if len(u_c) >= 2:
-            u_tree = cKDTree(u_c)
-            if len(u_c) > sample_for_h0:
-                ord_u = canonical_cell_order(u_c)
-                sub_u = u_c[ord_u[np.linspace(0, len(u_c) - 1, sample_for_h0, dtype=np.int64)]]
-                du, _ = u_tree.query(sub_u, k=2, workers=-1)
-            else:
-                du, _ = u_tree.query(u_c, k=2, workers=-1)
-            h0 = max(float(np.median(du[:, 1])), 1e-8)
-        else:
-            h0 = 1e-8
-    else:
-        h0 = max(float(np.median(d1[:, 1])), 1e-8)
-    mins = c.min(axis=0)
-    maxs = c.max(axis=0)
-    L_omega = float(np.linalg.norm(maxs - mins))
-    # Uncapped dyadic octave ladder up to natural tissue diameter L_omega / 4
+        # No physical length is identified on a one-site observation.
+        h0 = r_char = 1.0
+    L_omega = float(np.linalg.norm(np.ptp(c, axis=0)))
     max_m = max(2, int(np.floor(np.log2(max(L_omega / (4.0 * h0), 2.0)))))
-    lams = np.array([h0 * (2.0 ** m) for m in range(max_m + 1)], dtype=np.float64)
-    return h0, L_omega, lams
+    lams = h0 * np.exp2(np.arange(max_m + 1, dtype=np.float64))
+    return h0, L_omega, lams, r_char
+
+
+def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int | None = None, seed: int = 0):
+    """Exact site-median nearest spacing, extent and dyadic scales.
+
+    The two historical sampling arguments are accepted for compatibility.
+    All distinct sites contribute, independently of ordering or seed.
+    """
+    del sample_for_h0, seed
+    return _site_scales(coords)[:3]
 
 
 def fit_kme_rff_lift(Z: np.ndarray, seed: int = 0, order: np.ndarray | None = None) -> dict:

@@ -2343,7 +2343,7 @@ def test_e2_loop2_cuda_cpu_svg_fastpath_parity():
     torch = pytest.importorskip("torch")
     from solstice import find_svgs
     if not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
+        pytest.skip("CUDA not available")
     rng = np.random.default_rng(99)
     gx, gy = np.meshgrid(np.arange(25, dtype=float), np.arange(25, dtype=float))
     coords = np.column_stack([gx.ravel(), gy.ravel()])
