@@ -1,5 +1,5 @@
 """
-High-level SOLSTICE estimator and seamless AnnData / Scanpy interface (v0.7.0, multi-sample & flagship-scale ready).
+High-level SOLSTICE estimator and seamless AnnData / Scanpy interface (multi-sample & flagship-scale ready).
 """
 from __future__ import annotations
 import warnings

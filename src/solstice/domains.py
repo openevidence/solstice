@@ -1,7 +1,7 @@
 """
 Unified Multi-Scale Spatial Domains, Micro-Niches, and Zero-Drift Out-of-Sample transform() (Native 2D, 3D & Multi-Sample).
 
-v0.6.0 Universal Production Architecture (Zero Tuning Knobs, Zero Regime Switches):
+Universal Production Architecture (Zero Tuning Knobs, Zero Regime Switches):
   1. Column-Chunked Exact Analytic 1-Hop + 2-Hop Spatial Gene Weighting (< 1 GB RAM at 5M x 18k):
      sample-aware centering (zero donor batch confounding), exact analytic 1-hop null moments,
      and N-invariant Empirical-Bayes effect-size gene weighting so spatial gene shrinkage does not
@@ -18,21 +18,28 @@ from dataclasses import dataclass
 import warnings
 import numpy as np
 import scipy.sparse as sp
-from scipy.special import ndtr, ndtri
+from scipy.linalg import eigh as _gen_eigh
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist as _scipy_cdist
+from scipy.stats import t as student_t
+from scipy.special import i0e, i1e, ndtr, ndtri, ndtri
 from collections import deque
-from sklearn.cluster import AgglomerativeClustering
+from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.mixture import GaussianMixture
 from sklearn.utils.extmath import svd_flip
 from .canonical import (
     canonical_cell_order,
     eb_library_size,
     fit_binary_cloglog_newton,
+    fit_binary_iv_cloglog_chunk,
     fit_kme_rff_lift,
     is_binary_count_matrix,
     is_raw_integer_counts,
     solve_binary_cloglog_rows,
     transform_kme_rff,
 )
+from .depth import DepthCurves
 from .geometry import SpatialComplex
 
 _CV_BASE_LADDER = (0.75, 1.25, 2.0, 3.0, 4.0)
@@ -366,10 +373,10 @@ class _PoissonPearsonMatrix:
 
 
 
-
 class _BinaryCloglogMatrix:
-    """Chunked matrix-free exact cloglog Bernoulli Pearson residual operator for binary {0, 1} matrices:
-    y_{ij} = (B_{ij} - q_{ij}) / sqrt(q_{ij} * (1 - q_{ij})),  q_{ij} = 1 - exp(-lam_i * p_j).
+    """Chunked matrix-free Instrumental-Variable (2SLS) monotone-concave cloglog Bernoulli Pearson residual operator:
+    y_{ij} = (B_{ij} - q_{ij}) / sqrt(q_{ij} * (1 - q_{ij})),
+    q_{ij} = 1 - exp(-exp(a_j + b_j * log(lam_i))),  b_j in [0, 1].
     """
 
     def __init__(
@@ -377,6 +384,9 @@ class _BinaryCloglogMatrix:
         X: np.ndarray | sp.spmatrix,
         sample_indices: list[np.ndarray],
         p_g_fixed: np.ndarray | None = None,
+        a_g_fixed: np.ndarray | None = None,
+        b_g_fixed: np.ndarray | None = None,
+        dec: SpatialComplex | None = None,
     ):
         self.X = X
         self.is_sp = sp.issparse(X)
@@ -388,18 +398,69 @@ class _BinaryCloglogMatrix:
         self.n_samples = len(sample_indices)
         self.lam = np.zeros(N, dtype=np.float64)
         self.p_col_list: list[np.ndarray] = []
+        self.a_col_list: list[np.ndarray] = []
+        self.b_col_list: list[np.ndarray] = []
+
+        def _fit_iv_ab(X_sub, lam_s, p_s, z_sm_s):
+            n_s, g_s = X_sub.shape
+            a_s = np.full(g_s, -30.0, dtype=np.float64)
+            b_s = np.ones(g_s, dtype=np.float64)
+            if z_sm_s is None:
+                fin_p = np.isfinite(p_s) & (p_s > 0.0)
+                a_s[fin_p] = np.log(np.maximum(p_s[fin_p], 1e-12))
+                a_s[~np.isfinite(p_s)] = 6.0
+                return a_s, b_s
+            is_sp_s = sp.issparse(X_sub)
+            X_s_csc = X_sub.tocsc() if is_sp_s else None
+            g_blk = max(32, min(256, int(16_000_000 // max(n_s, 1))))
+            for g0 in range(0, g_s, g_blk):
+                g1 = min(g_s, g0 + g_blk)
+                Bb = X_s_csc[:, g0:g1].toarray().astype(np.float64) if is_sp_s else np.asarray(X_sub[:, g0:g1], dtype=np.float64)
+                _, a_b, b_b = fit_binary_iv_cloglog_chunk(Bb, lam_s, p_s[g0:g1], z_sm_s, tau_mult=1.0)
+                a_s[g0:g1] = a_b
+                b_s[g0:g1] = b_b
+            return a_s, b_s
+
+        def _compute_z_sm(dec_obj, lam_all):
+            if dec_obj is None or dec_obj.N != N:
+                return None
+            fin_r = np.isfinite(lam_all) & (lam_all > 0.0)
+            if not np.any(fin_r):
+                return None
+            max_fin = float(np.max(lam_all[fin_r]))
+            lam_clip = np.where(fin_r, lam_all, max_fin)
+            lam_med = float(dec_obj.lams[-2]) if len(dec_obj.lams) >= 2 else float(dec_obj.lams[-1])
+            return np.maximum(dec_obj.solve_resolvent(lam_clip, lam_med), 1e-12)
+
         if p_g_fixed is not None:
             pf = np.asarray(p_g_fixed, dtype=np.float64)
             self.lam[:] = solve_binary_cloglog_rows(self.X_csr if self.is_sp else X, pf)
             self.p_col_list = [pf]
             self.p_g_global = pf
+            if a_g_fixed is not None and b_g_fixed is not None:
+                af = np.asarray(a_g_fixed, dtype=np.float64)
+                bf = np.asarray(b_g_fixed, dtype=np.float64)
+            else:
+                af = np.where(np.isfinite(pf) & (pf > 0.0), np.log(np.maximum(pf, 1e-12)), np.where(~np.isfinite(pf), 6.0, -30.0))
+                bf = np.ones(G, dtype=np.float64)
+            self.a_col_list = [af]
+            self.b_col_list = [bf]
+            self.a_g_global = af
+            self.b_g_global = bf
             self.per_sample_p = False
             self._sample_of_row = None
         elif self.n_samples <= 1:
-            ls, ps = fit_binary_cloglog_newton(self.X_csr if self.is_sp else X)
+            X_in = self.X_csr if self.is_sp else X
+            ls, ps = fit_binary_cloglog_newton(X_in)
             self.lam[:] = ls
+            z_sm = _compute_z_sm(dec, ls)
+            a_s, b_s = _fit_iv_ab(X_in, ls, ps, z_sm)
             self.p_col_list = [ps]
+            self.a_col_list = [a_s]
+            self.b_col_list = [b_s]
             self.p_g_global = ps
+            self.a_g_global = a_s
+            self.b_g_global = b_s
             self.per_sample_p = False
             self._sample_of_row = None
         else:
@@ -413,20 +474,42 @@ class _BinaryCloglogMatrix:
                 ls, ps = fit_binary_cloglog_newton(Xs)
                 self.lam[idx_s] = ls
                 self.p_col_list.append(ps)
-            _, pg_all = fit_binary_cloglog_newton(self.X_csr if self.is_sp else X)
+            z_sm_all = _compute_z_sm(dec, self.lam)
+            for s_i, idx_s in enumerate(sample_indices):
+                if len(idx_s) == 0:
+                    self.a_col_list.append(np.full(G, -30.0, dtype=np.float64))
+                    self.b_col_list.append(np.ones(G, dtype=np.float64))
+                    continue
+                Xs = self.X_csr[idx_s] if self.is_sp else X[idx_s]
+                z_s = None if z_sm_all is None else z_sm_all[idx_s]
+                a_s, b_s = _fit_iv_ab(Xs, self.lam[idx_s], self.p_col_list[s_i], z_s)
+                self.a_col_list.append(a_s)
+                self.b_col_list.append(b_s)
+            X_in = self.X_csr if self.is_sp else X
+            l_all, pg_all = fit_binary_cloglog_newton(X_in)
+            a_all, b_all = _fit_iv_ab(X_in, l_all, pg_all, z_sm_all)
             self.p_g_global = pg_all
+            self.a_g_global = a_all
+            self.b_g_global = b_all
             self.per_sample_p = True
             self._sample_of_row = sr
 
     @staticmethod
-    def _resid_block(Bb: np.ndarray, lam_r: np.ndarray, p_c: np.ndarray) -> np.ndarray:
-        with np.errstate(invalid="ignore", over="ignore"):
-            eta = lam_r[:, None] * p_c[None, :]
-        eta = np.where(np.isnan(eta), 0.0, eta)
-        q = np.clip(-np.expm1(-np.minimum(eta, 700.0)), 0.0, 1.0)
+    def _resid_block(Bb: np.ndarray, lam_r: np.ndarray, p_c: np.ndarray, a_c: np.ndarray, b_c: np.ndarray) -> np.ndarray:
+        fin_r = np.isfinite(lam_r) & (lam_r > 0.0)
+        sat_r = ~np.isfinite(lam_r)
+        fin_c = np.isfinite(p_c) & (p_c > 0.0)
+        sat_c = ~np.isfinite(p_c)
+        lx = np.where(fin_r, np.log(np.maximum(np.where(fin_r, lam_r, 1.0), 1e-12)), -30.0)
+        lin = np.clip(a_c[None, :] + lx[:, None] * b_c[None, :], -30.0, 6.0)
+        q = np.clip(-np.expm1(-np.exp(lin)), 0.0, 1.0)
+        q = np.where(fin_r[:, None] & fin_c[None, :], q, 0.0)
+        if np.any(sat_r):
+            q[sat_r, :] = 1.0
+        if np.any(sat_c):
+            q[:, sat_c] = 1.0
         v = q * (1.0 - q)
-        ok_p = np.isfinite(p_c) & (p_c > 0.0)
-        return np.where((v > 1e-8) & ok_p[None, :], (Bb - q) / np.sqrt(np.maximum(v, 1e-8)), 0.0)
+        return np.where((v > 1e-8) & fin_r[:, None] & fin_c[None, :], (Bb - q) / np.sqrt(np.maximum(v, 1e-8)), 0.0)
 
     def _raw_block(self, rows, cols) -> np.ndarray:
         if self.is_sp:
@@ -441,13 +524,13 @@ class _BinaryCloglogMatrix:
             Bb = np.asarray(self.X[row_idx, g0:g1] if row_idx is not None else self.X[:, g0:g1], dtype=np.float64)
         lr = self.lam[row_idx] if row_idx is not None else self.lam
         if not self.per_sample_p:
-            return self._resid_block(Bb, lr, self.p_col_list[0][g0:g1])
+            return self._resid_block(Bb, lr, self.p_col_list[0][g0:g1], self.a_col_list[0][g0:g1], self.b_col_list[0][g0:g1])
         out = np.zeros_like(Bb)
         s_rows = self._sample_of_row[row_idx] if row_idx is not None else self._sample_of_row
         for s_i in range(self.n_samples):
             m = s_rows == s_i
             if np.any(m):
-                out[m] = self._resid_block(Bb[m], lr[m], self.p_col_list[s_i][g0:g1])
+                out[m] = self._resid_block(Bb[m], lr[m], self.p_col_list[s_i][g0:g1], self.a_col_list[s_i][g0:g1], self.b_col_list[s_i][g0:g1])
         return out
 
     def sample_means_k(self, dec, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
@@ -459,11 +542,14 @@ class _BinaryCloglogMatrix:
             if len(idx_s) == 0:
                 continue
             rows = row_idx[idx_s] if row_idx is not None else idx_s
-            pc = (self.p_col_list[s_i] if self.per_sample_p else self.p_col_list[0])[keep_idx]
+            s_use = s_i if self.per_sample_p else 0
+            pc = self.p_col_list[s_use][keep_idx]
+            ac = self.a_col_list[s_use][keep_idx]
+            bc = self.b_col_list[s_use][keep_idx]
             acc = np.zeros(G_sp, dtype=np.float64)
             for i0 in range(0, len(rows), r_chunk):
                 rr = rows[i0 : i0 + r_chunk]
-                acc += np.sum(self._resid_block(self._raw_block(rr, keep_idx), self.lam[rr], pc), axis=0)
+                acc += np.sum(self._resid_block(self._raw_block(rr, keep_idx), self.lam[rr], pc, ac, bc), axis=0)
             out[s_i] = acc / float(len(rows))
         return out
 
@@ -480,14 +566,14 @@ class _BinaryCloglogMatrix:
             Bb = self._raw_block(rows, keep_idx)
             lr = self.lam[rows]
             if not self.per_sample_p:
-                Rb = self._resid_block(Bb, lr, self.p_col_list[0][keep_idx])
+                Rb = self._resid_block(Bb, lr, self.p_col_list[0][keep_idx], self.a_col_list[0][keep_idx], self.b_col_list[0][keep_idx])
             else:
                 Rb = np.zeros_like(Bb)
                 sr = self._sample_of_row[rows]
                 for s_i in range(self.n_samples):
                     m = sr == s_i
                     if np.any(m):
-                        Rb[m] = self._resid_block(Bb[m], lr[m], self.p_col_list[s_i][keep_idx])
+                        Rb[m] = self._resid_block(Bb[m], lr[m], self.p_col_list[s_i][keep_idx], self.a_col_list[s_i][keep_idx], self.b_col_list[s_i][keep_idx])
             out[i0:i1] = Rb @ Vw
         return out
 
@@ -504,15 +590,344 @@ class _BinaryCloglogMatrix:
             Bb = self._raw_block(rows, keep_idx)
             lr = self.lam[rows]
             if not self.per_sample_p:
-                Rb = self._resid_block(Bb, lr, self.p_col_list[0][keep_idx])
+                Rb = self._resid_block(Bb, lr, self.p_col_list[0][keep_idx], self.a_col_list[0][keep_idx], self.b_col_list[0][keep_idx])
             else:
                 Rb = np.zeros_like(Bb)
                 sr = self._sample_of_row[rows]
                 for s_i in range(self.n_samples):
                     m = sr == s_i
                     if np.any(m):
-                        Rb[m] = self._resid_block(Bb[m], lr[m], self.p_col_list[s_i][keep_idx])
+                        Rb[m] = self._resid_block(Bb[m], lr[m], self.p_col_list[s_i][keep_idx], self.a_col_list[s_i][keep_idx], self.b_col_list[s_i][keep_idx])
             out += Rb.T @ U_mat[i0:i1]
+        return out
+
+
+
+def _nb_log1p_expectation(
+    L_vals: np.ndarray,
+    p_g: np.ndarray,
+    alpha_g: np.ndarray,
+    L_med: float,
+) -> np.ndarray:
+    """Exact analytic E[log1p(Y * L_med / L)] under Y ~ NB(mu=L*p_g, dispersion=alpha_g) (Poisson when alpha_g=0)."""
+    L_col = np.maximum(np.asarray(L_vals, dtype=np.float64), 1.0)[:, None]
+    scale_g = float(L_med) / L_col
+    mu_mat = L_col * p_g[None, :]
+    al_mat = np.broadcast_to(alpha_g[None, :], mu_mat.shape)
+    small = mu_mat < 15.0
+    tay = np.maximum(
+        0.0,
+        np.log1p(mu_mat * scale_g)
+        - 0.5 * (mu_mat * (1.0 + al_mat * mu_mat)) * (scale_g ** 2) / ((1.0 + mu_mat * scale_g) ** 2),
+    )
+    if np.any(small):
+        mu_s = np.where(small, mu_mat, 0.0)
+        al_s = np.where(small, al_mat, 0.0)
+        am = al_s * mu_s
+        p0 = np.where(al_s > 1e-6, np.exp(-np.log1p(am) / np.maximum(al_s, 1e-6)), np.exp(-mu_s))
+        term = p0
+        acc = np.zeros_like(mu_s)
+        for k in range(1, 40):
+            mult = np.where(
+                al_s > 1e-6,
+                (1.0 + (k - 1) * al_s) / float(k) * (mu_s / (1.0 + am)),
+                mu_s / float(k),
+            )
+            term = term * mult
+            acc += term * np.log1p(float(k) * scale_g)
+        return np.where(small, acc, tay)
+    return tay
+
+
+class _NullCenteredLog1pMatrix(_BinaryCloglogMatrix):
+    """
+    Exact O(nnz) Sparse Local-NB Null-Centered log1p Operator:
+        X_ij = log1p(Y_ij * L_med / L_i) - E_{NB(L_i * p_g, alpha_g)}[log1p(Y * L_med / L_i)]
+    with exact 1-hop sparse quadratic-form overdispersion alpha_g and exact 64-knot log-depth
+    expectation interpolation (zero dense N x G materialization, zero-drift transform()).
+    """
+
+    def __init__(
+        self,
+        X: np.ndarray | sp.spmatrix,
+        sample_indices: list[np.ndarray],
+        dec: SpatialComplex | None = None,
+        p_g_fixed: np.ndarray | None = None,
+        alpha_g_fixed: np.ndarray | None = None,
+        L_med_fixed: float | None = None,
+        L_grid_fixed: np.ndarray | None = None,
+        E_grid_fixed: np.ndarray | None = None,
+    ):
+        X_csr = X.tocsr() if sp.issparse(X) else sp.csr_matrix(np.asarray(X, dtype=np.float64))
+        X_csr = X_csr.astype(np.float64, copy=False)
+        self.shape = X_csr.shape
+        N, G = self.shape
+
+        L_raw = np.asarray(X_csr.sum(axis=1), dtype=np.float64).ravel()
+        empty = L_raw <= 0.0
+        L = np.maximum(L_raw, 1.0)
+        self.L = L
+        self.empty = empty
+
+        if L_med_fixed is not None:
+            L_med = float(L_med_fixed)
+        else:
+            pos_L = L_raw[~empty]
+            L_med = float(np.median(pos_L)) if len(pos_L) > 0 else 1.0
+        L_med = max(L_med, 1.0)
+        self.L_med = L_med
+        self.L_bar_global = L_med
+        self.u_row = np.where(empty, 0.0, np.sqrt(L))
+
+        S_log = X_csr.copy()
+        if S_log.nnz > 0:
+            rows = np.repeat(np.arange(N, dtype=np.int64), np.diff(S_log.indptr))
+            S_log.data = np.log1p(S_log.data * (L_med / L[rows]))
+        self.S_csr = S_log.tocsr()
+        self.S_csc = S_log.tocsc()
+        self.is_sp = True
+        self.X_csr = self.S_csr
+        self.X_csc = self.S_csc
+        self.n_samples = len(sample_indices)
+        self.per_sample_pg = False
+        self.s_row = np.ones(N, dtype=np.float64)
+        self.lam = np.zeros(N, dtype=np.float64)
+        self.per_sample_p = False
+        self.p_col_list = [np.zeros(G, dtype=np.float64)]
+        self.sample_indices = sample_indices
+
+        if p_g_fixed is not None:
+            self.p_g = np.asarray(p_g_fixed, dtype=np.float64).copy()
+        else:
+            tot_L = float(np.sum(L_raw[~empty])) if np.any(~empty) else 1.0
+            self.p_g = np.asarray(X_csr.sum(axis=0), dtype=np.float64).ravel() / max(tot_L, 1e-12)
+        self.p_g_global = self.p_g
+
+        if alpha_g_fixed is not None:
+            self.alpha_g = np.asarray(alpha_g_fixed, dtype=np.float64).copy()
+        elif dec is not None and dec.E > 0 and np.any(~empty):
+            eu, ev = dec.edges[:, 0], dec.edges[:, 1]
+            valid_e = (~empty[eu]) & (~empty[ev])
+            if np.any(valid_e):
+                eu_v = eu[valid_e]
+                ev_v = ev[valid_e]
+                w_e = (L[eu_v] * L[ev_v]) / np.maximum(L[eu_v] + L[ev_v], 1e-12)
+                coef_a = float(np.mean(2.0 * w_e))
+                W_sym = sp.csr_matrix(
+                    (np.concatenate([w_e, w_e]), (np.concatenate([eu_v, ev_v]), np.concatenate([ev_v, eu_v]))),
+                    shape=(N, N),
+                )
+                d_w = np.asarray(W_sym.sum(axis=1)).ravel()
+                inv_L = np.where(empty, 0.0, 1.0 / L)
+                R_sp = sp.diags(inv_L) @ X_csr
+                R2 = R_sp.copy()
+                R2.data *= R2.data
+                term1 = np.asarray(d_w @ R2).ravel()
+                term2 = np.asarray((W_sym @ R_sp).multiply(R_sp).sum(axis=0)).ravel()
+                obs_v = np.maximum(0.0, (term1 - term2) / float(len(eu_v)))
+                self.alpha_g = np.clip(
+                    np.maximum(0.0, obs_v - self.p_g) / np.maximum(coef_a * (self.p_g ** 2), 1e-18),
+                    0.0,
+                    2.0,
+                )
+            else:
+                self.alpha_g = np.zeros(G, dtype=np.float64)
+        else:
+            self.alpha_g = np.zeros(G, dtype=np.float64)
+
+        if L_grid_fixed is not None and E_grid_fixed is not None:
+            L_grid = np.asarray(L_grid_fixed, dtype=np.float64)
+            E_grid = np.asarray(E_grid_fixed, dtype=np.float64)
+            # If any query cell has depth outside fitted grid, evaluate exact NB expectation for those rows
+            oob = (~empty) & ((L < L_grid[0]) | (L > L_grid[-1]))
+            if np.any(oob):
+                oob_idx = np.flatnonzero(oob)
+                uniq_L, inv_u = np.unique(L[oob_idx], return_inverse=True)
+                E_oob = _nb_log1p_expectation(uniq_L, self.p_g, self.alpha_g, L_med)
+                K_base = len(L_grid)
+                self.L_grid = L_grid
+                self.E_grid = np.vstack([E_grid, E_oob])
+                K_tot = self.E_grid.shape[0]
+                in_idx = np.flatnonzero((~empty) & (~oob))
+                rows_l, cols_l, data_l = [], [], []
+                if len(in_idx) > 0:
+                    log_Lg = np.log(L_grid)
+                    log_Li = np.log(L[in_idx])
+                    idx = np.clip(np.searchsorted(log_Lg, log_Li) - 1, 0, K_base - 2)
+                    t = np.clip((log_Li - log_Lg[idx]) / np.maximum(log_Lg[idx + 1] - log_Lg[idx], 1e-12), 0.0, 1.0)
+                    rows_l.extend([in_idx, in_idx])
+                    cols_l.extend([idx, idx + 1])
+                    data_l.extend([1.0 - t, t])
+                rows_l.append(oob_idx)
+                cols_l.append(K_base + inv_u)
+                data_l.append(np.ones(len(oob_idx), dtype=np.float64))
+                self.W_int = sp.csr_matrix(
+                    (np.concatenate(data_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
+                    shape=(N, K_tot),
+                )
+            else:
+                self.L_grid = L_grid
+                self.E_grid = E_grid
+                K_grid = len(L_grid)
+                act = np.flatnonzero(~empty)
+                if len(act) > 0:
+                    log_Lg = np.log(L_grid)
+                    log_La = np.log(L[act])
+                    idx = np.clip(np.searchsorted(log_Lg, log_La) - 1, 0, K_grid - 2)
+                    t = np.clip((log_La - log_Lg[idx]) / np.maximum(log_Lg[idx + 1] - log_Lg[idx], 1e-12), 0.0, 1.0)
+                    self.W_int = sp.csr_matrix(
+                        (np.concatenate([1.0 - t, t]), (np.concatenate([act, act]), np.concatenate([idx, idx + 1]))),
+                        shape=(N, K_grid),
+                    )
+                else:
+                    self.W_int = sp.csr_matrix((N, K_grid), dtype=np.float64)
+        else:
+            K_grid = 64
+            pos_L = L[~empty]
+            L_lo = max(1.0, (float(np.min(pos_L)) if len(pos_L) > 0 else 1.0) * 0.99)
+            L_hi = max(L_lo * 1.01, (float(np.max(pos_L)) if len(pos_L) > 0 else 1.0) * 1.01)
+            L_grid = np.geomspace(L_lo, L_hi, K_grid)
+            self.L_grid = L_grid
+            self.E_grid = _nb_log1p_expectation(L_grid, self.p_g, self.alpha_g, L_med)
+            act = np.flatnonzero(~empty)
+            if len(act) > 0:
+                log_Lg = np.log(L_grid)
+                log_La = np.log(L[act])
+                idx = np.clip(np.searchsorted(log_Lg, log_La) - 1, 0, K_grid - 2)
+                t = np.clip((log_La - log_Lg[idx]) / np.maximum(log_Lg[idx + 1] - log_Lg[idx], 1e-12), 0.0, 1.0)
+                self.W_int = sp.csr_matrix(
+                    (np.concatenate([1.0 - t, t]), (np.concatenate([act, act]), np.concatenate([idx, idx + 1]))),
+                    shape=(N, K_grid),
+                )
+            else:
+                self.W_int = sp.csr_matrix((N, K_grid), dtype=np.float64)
+        self.W_int_T = self.W_int.T.tocsr()
+
+    def _raw_block(self, r_arr, k_sl):
+        return self.S_csr[r_arr][:, k_sl].toarray() - (self.W_int[r_arr] @ self.E_grid[:, k_sl])
+
+    def _resid_block(self, Bb, lr, pc, ac=None, bc=None):
+        return Bb
+
+    def dense_col_chunk(self, g0: int, g1: int, row_idx: np.ndarray | None = None) -> np.ndarray:
+        if row_idx is None:
+            return self.S_csc[:, g0:g1].toarray() - (self.W_int @ self.E_grid[:, g0:g1])
+        return self.S_csc[row_idx, g0:g1].toarray() - (self.W_int[row_idx] @ self.E_grid[:, g0:g1])
+
+    def sample_means_k(self, dec, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
+        G_sp = int(np.sum(keep_sp))
+        out = np.zeros((dec.n_samples, G_sp), dtype=np.float64)
+        Ek = self.E_grid[:, keep_sp]
+        for s_i, idx_s in enumerate(dec.sample_indices):
+            if len(idx_s) == 0:
+                continue
+            rows = row_idx[idx_s] if row_idx is not None else idx_s
+            s_sum = np.asarray(self.S_csr[rows].sum(axis=0)).ravel()[keep_sp]
+            w_sum = np.asarray(self.W_int[rows].sum(axis=0)).ravel()
+            out[s_i] = (s_sum - w_sum @ Ek) / float(len(rows))
+        return out
+
+    def matmat_k(self, Vw: np.ndarray, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
+        G = self.shape[1]
+        W_full = np.zeros((G, Vw.shape[1]), dtype=np.float64)
+        W_full[keep_sp] = Vw
+        EV = self.E_grid[:, keep_sp] @ Vw
+        if row_idx is None:
+            return np.asarray(self.S_csr @ W_full, dtype=np.float64) - (self.W_int @ EV)
+        return np.asarray(self.S_csr[row_idx] @ W_full, dtype=np.float64) - (self.W_int[row_idx] @ EV)
+
+    def rmatmat_k(self, U_mat: np.ndarray, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
+        if row_idx is None:
+            WU = self.W_int_T @ U_mat
+            acc = np.asarray(self.S_csr.T @ U_mat, dtype=np.float64)
+        else:
+            WU = self.W_int[row_idx].T @ U_mat
+            acc = np.asarray(self.S_csr[row_idx].T @ U_mat, dtype=np.float64)
+        return acc[keep_sp] - (self.E_grid[:, keep_sp].T @ WU)
+
+
+
+class _BetweenPlaceBinary(_BinaryCloglogMatrix):
+    """Binary residuals that average to zero at every place under the null, whatever the cell sizes (see depth.py). Used by the K = 1 gate."""
+
+    def __init__(self, base: "_BinaryCloglogMatrix", dec: SpatialComplex):
+        self.__dict__.update(base.__dict__)
+        self._n_threads = 1
+        self._B = self.X_csr if self.is_sp else sp.csr_matrix(np.asarray(self.X, dtype=np.float64))
+        hops = (dec.G0 @ dec.G0 + dec.G0).tocsr()
+        hops.setdiag(0.0)
+        hops.eliminate_zeros()
+        self._W = hops
+        self._code = np.asarray(dec.sample_codes) if dec.n_samples > 1 else np.zeros(self.shape[0], dtype=np.int64)
+        self._where = np.zeros(self.shape[0], dtype=np.int64)
+        self._cells = [np.flatnonzero(self._code == s) for s in range(max(dec.n_samples, 1))]
+        for ix in self._cells:
+            self._where[ix] = np.arange(len(ix))
+        rates = [np.asarray(self._B[ix].mean(axis=0)).ravel() for ix in self._cells]
+        self.bp = [DepthCurves(self.lam[ix], r) for ix, r in zip(self._cells, rates)]
+        rate = np.asarray(self._B.mean(axis=0)).ravel()
+        self.gene_sd = np.sqrt(np.maximum(rate * (1.0 - rate), 1e-8))
+
+    def trained_on(self, rows: np.ndarray) -> "_BetweenPlaceBinary":
+        """The same residuals with depth response, default curves, and gene scale learned from `rows` alone."""
+        out = object.__new__(_BetweenPlaceBinary)
+        out.__dict__.update(self.__dict__)
+        rows = np.asarray(rows, dtype=np.int64)
+        if len(rows) >= 2:
+            rate_tr = np.asarray(self._B[rows].mean(axis=0)).ravel()
+            out.gene_sd = np.sqrt(np.maximum(rate_tr * (1.0 - rate_tr), 1e-8))
+        new_bp = []
+        for s, ix in enumerate(self._cells):
+            tr_global = rows[self._code[rows] == s]
+            tr_local = self._where[tr_global]
+            Bx = self._B[ix]
+            if len(tr_local) >= 2:
+                r_tr = np.asarray(Bx[tr_local].mean(axis=0)).ravel()
+                dc = DepthCurves(self.lam[ix], r_tr, train_rows=tr_local)
+                new_bp.append(dc.fit(Bx, self._W[ix][:, ix], tr_local))
+            else:
+                new_bp.append(self.bp[s])
+        out.bp = new_bp
+        return out
+
+    def _scaled(self, Bb: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+        if len(self.bp) == 1:
+            return self.bp[0].residual(Bb, rows, cols) / self.gene_sd[cols][None]
+        out = np.empty_like(Bb)
+        for s, m in enumerate(self.bp):
+            at = self._code[rows] == s
+            if at.any():
+                out[at] = m.residual(Bb[at], self._where[rows[at]], cols)
+        return out / self.gene_sd[cols][None]
+
+    def dense_col_chunk(self, g0: int, g1: int, row_idx: np.ndarray | None = None) -> np.ndarray:
+        rows = np.arange(self.shape[0]) if row_idx is None else row_idx
+        cols = np.arange(g0, g1)
+        return self._scaled(self._raw_block(rows, cols), rows, cols)
+
+    def matmat_k(self, Vw: np.ndarray, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
+        rows = np.arange(self.shape[0]) if row_idx is None else row_idx
+        cols = np.flatnonzero(keep_sp)
+        out = np.zeros((len(rows), Vw.shape[1]))
+        for a in range(0, len(cols), 1024):
+            c = cols[a : a + 1024]
+            out += self._scaled(self._raw_block(rows, c), rows, c) @ Vw[a : a + 1024]
+        return out
+
+    def rmatmat_k(self, U_mat: np.ndarray, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
+        rows = np.arange(self.shape[0]) if row_idx is None else row_idx
+        cols = np.flatnonzero(keep_sp)
+        return np.vstack([self._scaled(self._raw_block(rows, cols[a : a + 1024]), rows, cols[a : a + 1024]).T @ U_mat for a in range(0, len(cols), 1024)])
+
+    def sample_means_k(self, dec, keep_sp: np.ndarray, row_idx: np.ndarray | None = None) -> np.ndarray:
+        cols = np.flatnonzero(keep_sp)
+        out = np.zeros((dec.n_samples, len(cols)))
+        base = np.arange(self.shape[0]) if row_idx is None else row_idx
+        for s in range(dec.n_samples):
+            rows = base[self._code[base] == s] if dec.n_samples > 1 else base
+            for a in range(0, len(cols), 1024):
+                if len(rows):
+                    out[s, a : a + 1024] = self._scaled(self._raw_block(rows, cols[a : a + 1024]), rows, cols[a : a + 1024]).mean(axis=0)
         return out
 
 
@@ -711,6 +1126,633 @@ class _FullCellTiedGMM:
 
 
 
+
+def _build_potts_adjacency(dec: SpatialComplex, v_edge: np.ndarray | None = None) -> sp.csr_matrix:
+    """Row-normalized edge-preserving DEC spatial coupling matrix for Potts-MRF Variational EM."""
+    N = dec.N
+    if dec.E == 0:
+        return sp.csr_matrix((N, N), dtype=np.float64)
+    u, v = dec.edges[:, 0], dec.edges[:, 1]
+    w = dec.star1.copy()
+    if v_edge is not None and len(v_edge) == dec.E:
+        w = w * np.maximum(v_edge ** 2, 0.05)
+    W = sp.csr_matrix(
+        (np.concatenate([w, w]), (np.concatenate([u, v]), np.concatenate([v, u]))),
+        shape=(N, N),
+        dtype=np.float64,
+    )
+    rs = np.asarray(W.sum(axis=1), dtype=np.float64).ravel()
+    inv_rs = np.where(rs > 1e-12, 1.0 / np.maximum(rs, 1e-12), 0.0)
+    return (sp.diags(inv_rs) @ W).tocsr()
+
+
+def _block_krylov_svd(
+    matmat_fn,
+    rmatmat_fn,
+    n_dim: int,
+    g_dim: int,
+    k_req: int,
+    ord_c: np.ndarray,
+    n_steps: int = 8,
+    extra: int = 10,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Deterministic cell-side Block-Krylov SVD (zero RNG, bit-invariant to row/col shuffle & seed)."""
+    b = max(1, min(k_req + extra, max(1, n_dim - 1), g_dim))
+    # Deterministic DCT basis indexed strictly by canonical cell rank (zero RNG, row/col/seed invariant)
+    t_ord = (np.arange(n_dim, dtype=np.float64) + 0.5) / float(max(n_dim, 1))
+    freqs = np.arange(1, b + 1, dtype=np.float64)
+    Q0_ord, _ = np.linalg.qr(np.cos(np.pi * t_ord[:, None] * freqs[None, :]), mode="reduced")
+    Q = np.empty((n_dim, Q0_ord.shape[1]), dtype=np.float64)
+    Q[ord_c] = Q0_ord
+
+    blocks_ord: list[np.ndarray] = []
+    blocks: list[np.ndarray] = []
+    max_cols = min(max(1, n_dim - 1), g_dim)
+    for _ in range(n_steps):
+        Z = rmatmat_fn(Q)
+        Y = matmat_fn(Z)
+        Y_ord = Y[ord_c]
+        # Double-pass modified Gram-Schmidt in canonical row order for exact float64 orthogonality & row-shuffle parity
+        for prev in blocks_ord:
+            Y_ord -= prev @ (prev.T @ Y_ord)
+        for prev in blocks_ord:
+            Y_ord -= prev @ (prev.T @ Y_ord)
+        Qn_ord, Rn = np.linalg.qr(Y_ord, mode="reduced")
+        dr = np.abs(np.diag(Rn))
+        ref_scale = max(float(dr[0]) if len(dr) > 0 else 1.0, 1e-12)
+        keep = dr > 1e-12 * ref_scale
+        if not np.any(keep):
+            break
+        Qn_ord = Qn_ord[:, keep]
+        Qn = np.empty((n_dim, Qn_ord.shape[1]), dtype=np.float64)
+        Qn[ord_c] = Qn_ord
+        blocks_ord.append(Qn_ord)
+        blocks.append(Qn)
+        Q = Qn
+        if sum(bl.shape[1] for bl in blocks) >= max_cols:
+            break
+
+    if not blocks:
+        return (
+            np.zeros((n_dim, k_req), dtype=np.float64),
+            np.zeros(k_req, dtype=np.float64),
+            np.zeros((k_req, g_dim), dtype=np.float64),
+        )
+
+    K_mat = np.hstack(blocks)  # (N, m) orthonormal
+    B = rmatmat_fn(K_mat).T    # (m, G)
+    # Solve m x m symmetric Gram eigenproblem B B^T (100% column-permutation invariant up to machine precision)
+    G_b = B @ B.T
+    G_b = 0.5 * (G_b + G_b.T)
+    ev, evec = np.linalg.eigh(G_b)
+    ko = min(k_req, len(ev))
+    ord_e = np.argsort(ev)[::-1][:ko]
+    s = np.sqrt(np.maximum(ev[ord_e], 0.0)).astype(np.float64)
+    Ub = evec[:, ord_e]
+    U = (K_mat @ Ub).astype(np.float64)
+    Vt = ((Ub.T @ B) / np.maximum(s[:, None], 1e-12)).astype(np.float64)
+    if ko < k_req:
+        U_pad = np.zeros((n_dim, k_req), dtype=np.float64)
+        s_pad = np.zeros(k_req, dtype=np.float64)
+        Vt_pad = np.zeros((k_req, g_dim), dtype=np.float64)
+        U_pad[:, :ko] = U
+        s_pad[:ko] = s
+        Vt_pad[:ko, :] = Vt
+        U, s, Vt = U_pad, s_pad, Vt_pad
+    return U, s, Vt
+
+
+
+def _norm_center_rows(A: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Column-center and RMS-normalize a feature matrix, returning (A_norm, mean, rms)."""
+    mu = A.mean(axis=0)
+    Ac = A - mu[None, :]
+    rms = float(np.sqrt(np.mean(np.sum(Ac * Ac, axis=1)))) + 1e-12
+    return Ac / rms, mu, rms
+
+
+def _compute_local_gradients(dec: SpatialComplex, P: np.ndarray) -> np.ndarray:
+    """Exact O(N) weighted least-squares local spatial Jacobian J[i, a, c] = d P_c / d x_a."""
+    N, r = P.shape
+    d = dec.coords.shape[1]
+    if dec.E == 0:
+        return np.zeros((N, d, r), dtype=np.float64)
+    eu, ev = dec.edges[:, 0], dec.edges[:, 1]
+    src_e = np.concatenate([eu, ev])
+    dst_e = np.concatenate([ev, eu])
+    dx = (dec.coords[dst_e] - dec.coords[src_e]) / max(dec.h0, 1e-12)
+    w = np.exp(-0.5 * np.sum(dx * dx, axis=1))
+    dP = P[dst_e] - P[src_e]
+    G = np.zeros((N, d, d), dtype=np.float64)
+    RHS = np.zeros((N, d, r), dtype=np.float64)
+    for a in range(d):
+        for b in range(a, d):
+            acc = np.bincount(src_e, weights=w * dx[:, a] * dx[:, b], minlength=N)
+            G[:, a, b] = acc
+            if b != a:
+                G[:, b, a] = acc
+        w_dxa = (w * dx[:, a])[:, None] * dP
+        for c in range(r):
+            RHS[:, a, c] = np.bincount(src_e, weights=w_dxa[:, c], minlength=N)
+    tr_g = np.trace(G, axis1=1, axis2=2) / float(d)
+    reg = np.maximum(1e-3 * tr_g, 1e-8)
+    for a in range(d):
+        G[:, a, a] += reg
+    return np.linalg.solve(G, RHS)
+
+
+def _structure_tensor_and_m2(
+    dec: SpatialComplex,
+    P: np.ndarray,
+    lam_s: float,
+    cell_order: np.ndarray,
+    compute_m2: bool = True,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """
+    O(N) resolvent-smoothed structure tensor + Wishart-Bessel directional coherence +
+    M2 traceless normal-gradient generalized Rayleigh pencil (row-, column-, and rotation-invariant).
+    """
+    N, r = P.shape
+    d = dec.coords.shape[1]
+    if dec.E == 0 or d < 2 or r == 0:
+        return np.ones(dec.E, dtype=np.float64), np.zeros((r, 0), dtype=np.float64), 0.0
+
+    J = _compute_local_gradients(dec, P)
+    tri_idx = [(a, b) for a in range(d) for b in range(a, d)]
+    T_pack = np.column_stack([np.sum(J[:, a, :] * J[:, b, :], axis=1) for (a, b) in tri_idx])
+
+    rng_p = np.random.default_rng(709)
+    Z_pr = rng_p.choice(np.array([-1.0, 1.0]), size=(N, 16))
+    Zp = np.empty_like(Z_pr)
+    Zp[cell_order] = Z_pr
+    R_both = dec.solve_resolvent(np.hstack([T_pack, Zp]), lam=lam_s)
+    S_pack = R_both[:, : len(tri_idx)]
+    m_i = 1.0 / np.maximum(np.mean(R_both[:, len(tri_idx) :] ** 2, axis=1), 1e-6)
+
+    S = np.zeros((N, d, d), dtype=np.float64)
+    for idx_t, (a, b) in enumerate(tri_idx):
+        S[:, a, b] = S_pack[:, idx_t]
+        if b != a:
+            S[:, b, a] = S_pack[:, idx_t]
+    evals, evecs = np.linalg.eigh(S)
+    evals = np.maximum(evals, 1e-18)
+    n_i = evecs[:, :, -1]
+    l1 = evals[:, -1]
+    l2 = evals[:, -2]
+    kappa = np.clip(m_i * ((l1 - l2) ** 2) / np.maximum(4.0 * l1 * l2, 1e-18) - 2.0, 0.0, 100.0)
+    rho = i1e(kappa) / np.maximum(i0e(kappa), 1e-12)
+
+    eu, ev = dec.edges[:, 0], dec.edges[:, 1]
+    dx_e = dec.coords[ev] - dec.coords[eu]
+    u_e = dx_e / np.maximum(np.linalg.norm(dx_e, axis=1, keepdims=True), 1e-12)
+    S_e = 0.5 * (S[eu] + S[ev])
+    _, ev_e = np.linalg.eigh(S_e)
+    n_e = ev_e[:, :, -1]
+    rho_e = 0.5 * (rho[eu] + rho[ev])
+    cos2_e = np.sum(u_e * n_e, axis=1) ** 2
+    sin2_e = np.maximum(0.0, 1.0 - cos2_e)
+    aniso_fac = (1.0 - rho_e) + rho_e * (sin2_e + 0.04 * cos2_e)
+
+    if not compute_m2:
+        return aniso_fac, np.zeros((r, 0), dtype=np.float64), 0.0
+
+    # M2 Traceless Normal-Gradient Rayleigh Pencil A v = lam B v
+    g_n = np.einsum("nd,ndr->nr", n_i, J)
+    B = np.zeros((r, r), dtype=np.float64)
+    A_iso = np.zeros((r, r), dtype=np.float64)
+    for a in range(d):
+        Ja = J[:, a, :]
+        B += Ja.T @ Ja
+        A_iso += (Ja * rho[:, None]).T @ Ja
+    A_norm = (g_n * rho[:, None]).T @ g_n
+    A = (float(d) / float(d - 1)) * A_norm - (1.0 / float(d - 1)) * A_iso
+    A = 0.5 * (A + A.T)
+    B = 0.5 * (B + B.T)
+    tr_B = max(float(np.trace(B)) / float(r), 1e-12)
+    lams, vecs = _gen_eigh(A, B + 1e-4 * tr_B * np.eye(r))
+    ord_all = np.argsort(lams)[::-1]
+    lams = lams[ord_all]
+    vecs = vecs[:, ord_all]
+    pos_idx = np.where(lams > 1e-4)[0]
+    if len(pos_idx) > 0:
+        lmax = float(lams[pos_idx[0]])
+        l_p = lams[pos_idx]
+        cum = np.cumsum(l_p ** 2) / max(float(np.sum(l_p ** 2)), 1e-12)
+        k_keep = min(len(pos_idx), 4, int(np.searchsorted(cum, 0.85)) + 1)
+        sel = pos_idx[:k_keep]
+        V_sel = vecs[:, sel].copy()
+        # Canonicalize eigenvector sign in canonical cell order for exact row/col/rotation invariance
+        proj_ord = P[cell_order] @ V_sel
+        for j in range(V_sel.shape[1]):
+            im = int(np.argmax(np.abs(proj_ord[:, j])))
+            if proj_ord[im, j] < 0.0:
+                V_sel[:, j] *= -1.0
+        T_pos = V_sel * lams[sel][None, :]
+    else:
+        lmax = 0.0
+        T_pos = np.zeros((r, 0), dtype=np.float64)
+    return aniso_fac, T_pos, lmax
+
+
+def _exact_surjection(scores: np.ndarray, K: int) -> np.ndarray:
+    """Minimum-posterior-cost surjection guaranteeing exactly K non-empty clusters when N >= K."""
+    lbl = np.argmax(scores, axis=1).astype(np.int64)
+    present = set(np.unique(lbl).tolist())
+    if len(present) == K or scores.shape[0] < K:
+        return lbl
+    missing = [c for c in range(K) if c not in present]
+    N = scores.shape[0]
+    cur_best = scores[np.arange(N), lbl]
+    cost_mat = cur_best[:, None] - scores[:, missing]
+    cand_set: set[int] = set()
+    for j in range(len(missing)):
+        cand_set.update(np.argsort(cost_mat[:, j])[: min(N, max(32, 4 * K))].tolist())
+    cand_idx = np.array(sorted(cand_set), dtype=np.int64)
+    r_ind, c_ind = linear_sum_assignment(cost_mat[cand_idx])
+    for ri, ci in zip(r_ind, c_ind):
+        lbl[cand_idx[ri]] = missing[ci]
+    return lbl
+
+
+def _build_first_ring_kernel(
+    coords_o: np.ndarray,
+    samp_o: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[np.ndarray]]:
+    """
+    Build per-sample h6-normalized coordinates and first-ring neighbour kernel (h=0.7*h6, cut=3.5*h, self=0)
+    with effective neighbour count m_i = 1 / sum_j W_ij^2 (exact scale/rotation/permutation invariance).
+    """
+    N = len(coords_o)
+    c_norm = coords_o.copy()
+    groups = [np.flatnonzero(samp_o == s) for s in np.unique(samp_o)]
+    for ix in groups:
+        c_norm[ix] -= c_norm[ix].mean(axis=0)
+        k6 = min(7, len(ix))
+        if k6 > 1:
+            h6 = max(float(np.median(cKDTree(c_norm[ix]).query(c_norm[ix], k=k6)[0][:, -1])), 1e-12)
+            c_norm[ix] /= h6
+    blocks = []
+    for ix in groups:
+        if len(ix) <= 1:
+            blocks.append((ix, sp.csr_matrix((len(ix), len(ix)), dtype=np.float64)))
+            continue
+        t = cKDTree(c_norm[ix])
+        D = t.sparse_distance_matrix(t, 2.45, output_type="coo_matrix").tocsr()
+        D.data = np.exp(-(D.data ** 2) / (2.0 * 0.7 * 0.7))
+        D.setdiag(0.0)
+        D.eliminate_zeros()
+        blocks.append((ix, D))
+    if len(blocks) == 1:
+        W = blocks[0][1]
+    else:
+        rr = np.concatenate([ix[D.tocoo().row] for ix, D in blocks]) if any(D.nnz > 0 for _, D in blocks) else np.zeros(0, dtype=np.int64)
+        cc = np.concatenate([ix[D.tocoo().col] for ix, D in blocks]) if any(D.nnz > 0 for _, D in blocks) else np.zeros(0, dtype=np.int64)
+        vv = np.concatenate([D.tocoo().data for _, D in blocks]) if any(D.nnz > 0 for _, D in blocks) else np.zeros(0, dtype=np.float64)
+        W = sp.csr_matrix((vv, (rr, cc)), shape=(N, N))
+    s1 = np.maximum(np.asarray(W.sum(axis=1)).ravel(), 1e-12)
+    W = (sp.diags(1.0 / s1) @ W).tocsr()
+    W.sort_indices()
+    m_np = (1.0 / np.maximum(np.asarray(W.multiply(W).sum(axis=1)).ravel(), 1e-9)).astype(np.float32)
+    m_np[s1 <= 1e-12] = 0.0
+    n_deg = np.diff(W.indptr)
+    max_deg = max(int(n_deg.max()) if len(n_deg) else 0, 1)
+    nb_idx = np.zeros((N, max_deg), dtype=np.int64)
+    nb_wt = np.zeros((N, max_deg), dtype=np.float32)
+    mask_d = np.arange(max_deg)[None, :] < n_deg[:, None]
+    nb_idx[mask_d] = W.indices
+    nb_wt[mask_d] = W.data.astype(np.float32)
+    return c_norm, nb_idx, nb_wt, m_np, groups
+
+
+def _assign_states_from_centers(Z_ord: np.ndarray, centers_list: list[np.ndarray]) -> list[tuple[int, np.ndarray]]:
+    """Assign each cell in canonical order to its nearest single-cell state center (chunked O(N) memory)."""
+    N = len(Z_ord)
+    states: list[tuple[int, np.ndarray]] = []
+    for C in centers_list:
+        M = len(C)
+        c2 = np.sum(C * C, axis=1)[None, :]
+        lbl = np.empty(N, dtype=np.int64)
+        for i0 in range(0, N, 8192):
+            Zb = Z_ord[i0 : i0 + 8192]
+            z2 = np.sum(Zb * Zb, axis=1, keepdims=True)
+            d2 = np.maximum(z2 + c2 - 2.0 * (Zb @ C.T), 0.0)
+            lbl[i0 : i0 + 8192] = np.argmin(d2, axis=1)
+        states.append((M, lbl))
+    return states
+
+
+class _PottsMRFGMM:
+    """Full-N chunked Ridge-Tied Gaussian Mixture coupled with edge-preserving Potts-MRF Variational EM."""
+
+    def __init__(
+        self,
+        weights: np.ndarray,
+        means: np.ndarray,
+        cov: np.ndarray,
+        beta: float = 3.0,
+        reg_frac: float = 0.10,
+    ):
+        self.weights_ = np.asarray(weights, dtype=np.float64)
+        self.means_ = np.asarray(means, dtype=np.float64)
+        self.covariance_ = np.asarray(cov, dtype=np.float64)
+        self.beta_ = float(beta)
+        self.reg_frac_ = float(reg_frac)
+        self.n_components = len(self.weights_)
+        self._prec_chol = None
+        self._log_det = 0.0
+        self._refresh_precision()
+
+    def _refresh_precision(self):
+        d = self.covariance_.shape[0]
+        cov = 0.5 * (self.covariance_ + self.covariance_.T)
+        cov[np.diag_indices(d)] = np.maximum(cov[np.diag_indices(d)], 1e-8)
+        L = np.linalg.cholesky(cov)
+        self._prec_chol = np.linalg.solve(L, np.eye(d, dtype=np.float64)).T
+        self._log_det = 2.0 * float(np.sum(np.log(np.diag(L))))
+
+    def _log_prob_chunk(self, Xc: np.ndarray) -> np.ndarray:
+        d = self.means_.shape[1]
+        XP = Xc @ self._prec_chol
+        MP = self.means_ @ self._prec_chol
+        x2 = np.sum(XP * XP, axis=1, keepdims=True)
+        m2 = np.sum(MP * MP, axis=1, keepdims=True).T
+        maha = np.maximum(x2 + m2 - 2.0 * (XP @ MP.T), 0.0)
+        const = -0.5 * (d * np.log(2.0 * np.pi) + self._log_det)
+        return np.log(np.maximum(self.weights_, 1e-12))[None, :] + const - 0.5 * maha
+
+    def _log_prob_all(self, X: np.ndarray) -> np.ndarray:
+        N = X.shape[0]
+        out = np.empty((N, self.n_components), dtype=np.float64)
+        chunk = 50_000
+        for i0 in range(0, N, chunk):
+            out[i0 : i0 + chunk] = self._log_prob_chunk(X[i0 : i0 + chunk])
+        return out
+
+    def score(self, X: np.ndarray) -> float:
+        N = X.shape[0]
+        chunk = 50_000
+        tot = 0.0
+        for i0 in range(0, N, chunk):
+            lp = self._log_prob_chunk(X[i0 : i0 + chunk])
+            mx = np.max(lp, axis=1)
+            tot += float(np.sum(mx + np.log(np.sum(np.exp(lp - mx[:, None]), axis=1))))
+        return tot / max(N, 1)
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        N = X.shape[0]
+        out = np.empty((N, self.n_components), dtype=np.float64)
+        chunk = 50_000
+        for i0 in range(0, N, chunk):
+            lp = self._log_prob_chunk(X[i0 : i0 + chunk])
+            mx = np.max(lp, axis=1, keepdims=True)
+            ex = np.exp(lp - mx)
+            out[i0 : i0 + chunk] = ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-30)
+        return out
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        if self.n_components <= 1:
+            return np.zeros(X.shape[0], dtype=np.int64)
+        return np.argmax(self.predict_proba(X), axis=1).astype(np.int64)
+
+    def predict_spatial(self, X: np.ndarray, W_potts: sp.csr_matrix, n_iter: int = 25) -> np.ndarray:
+        """Zero-drift out-of-sample Potts-MRF Mean-Field E-step with frozen parameters."""
+        N = X.shape[0]
+        if self.n_components <= 1 or N == 0:
+            return np.zeros(N, dtype=np.int64)
+        ll = self._log_prob_all(X)
+        if W_potts.nnz == 0 or self.beta_ <= 1e-6:
+            return np.argmax(ll, axis=1).astype(np.int64)
+        mx0 = np.max(ll, axis=1, keepdims=True)
+        ex0 = np.exp(ll - mx0)
+        resp = ex0 / np.maximum(np.sum(ex0, axis=1, keepdims=True), 1e-30)
+        for it in range(n_iter):
+            logits = ll + self.beta_ * (W_potts @ resp)
+            logits -= np.max(logits, axis=1, keepdims=True)
+            ex = np.exp(logits)
+            resp_new = ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-30)
+            if float(np.max(np.abs(resp_new - resp))) < 1e-3 and it >= 4:
+                resp = resp_new
+                break
+            resp = resp_new
+        return np.argmax(resp, axis=1).astype(np.int64)
+
+    @classmethod
+    def fit_spatial(
+        cls,
+        X: np.ndarray,
+        n_components: int,
+        W_potts: sp.csr_matrix,
+        reg_frac: float = 0.20,
+        order: np.ndarray | None = None,
+        beta_mult: float = 1.0,
+        n_iter: int = 25,
+        exact_k: bool = False,
+        seed: int = 0,
+        n_starts: int = 10,
+    ) -> tuple["_PottsMRFGMM", np.ndarray]:
+        N, d = X.shape
+        K = int(n_components)
+        tr_idx = (
+            order[np.linspace(0, N - 1, 25_000, dtype=np.int64)]
+            if (order is not None and N > 25_000)
+            else (order if order is not None else np.arange(N, dtype=np.int64))
+        )
+        tr_avg_init = max(float(np.mean(np.var(X[tr_idx], axis=0))), 1e-8)
+
+        if K <= 1 or N <= K:
+            mu0 = X.mean(axis=0, keepdims=True)
+            Xc = X - mu0
+            cov0 = (Xc.T @ Xc) / max(N, 1)
+            cov0 = 0.5 * (cov0 + cov0.T)
+            cov0 = (1.0 - reg_frac) * cov0 + reg_frac * tr_avg_init * np.eye(d)
+            wss0 = float(np.sum(Xc * Xc))
+            if K <= 1:
+                model = cls(np.array([1.0]), mu0, cov0, beta=0.0, reg_frac=reg_frac)
+                model.wss_ = wss0
+                return model, np.zeros(N, dtype=np.int64)
+            means = np.zeros((K, d), dtype=np.float64)
+            for c in range(K):
+                means[c] = X[c % N]
+            model = cls(np.full(K, 1.0 / K), means, cov0, beta=0.0, reg_frac=reg_frac)
+            model.wss_ = 0.0
+            return model, np.arange(N, dtype=np.int64) % K
+
+        sub_n = min(N, 2048)
+        if order is not None:
+            sub_idx = order[np.linspace(0, N - 1, sub_n, dtype=np.int64)] if N > sub_n else order
+        else:
+            sub_idx = np.linspace(0, N - 1, sub_n, dtype=np.int64) if N > sub_n else np.arange(N, dtype=np.int64)
+        Xs = X[sub_idx]
+        chunk = 50_000
+
+        # Deterministic geometric multi-starts (zero RNG -> exact seed, permutation, and CPU/GPU invariance):
+        # (1) Ward hierarchical centroids, (2) PC1-quantile laminar centroids, (3) Gonzalez farthest-point k-center centroids.
+        def _assign_centers(cc: np.ndarray) -> np.ndarray:
+            c2 = np.sum(cc * cc, axis=1)[None, :]
+            lbl_out = np.empty(N, dtype=np.int64)
+            for i0 in range(0, N, chunk):
+                Xc = X[i0 : i0 + chunk]
+                d2 = np.maximum(np.sum(Xc * Xc, axis=1, keepdims=True) + c2 - 2.0 * (Xc @ cc.T), 0.0)
+                lbl_out[i0 : i0 + chunk] = np.argmin(d2, axis=1)
+            return lbl_out
+
+        inits: list[np.ndarray] = []
+        # Start 1: Ward hierarchical clustering
+        lbl_w = AgglomerativeClustering(n_clusters=K, linkage="ward").fit_predict(Xs)
+        c_w = np.array([Xs[lbl_w == c].mean(axis=0) if np.any(lbl_w == c) else Xs[c % len(Xs)] for c in range(K)])
+        inits.append(_assign_centers(c_w))
+
+        if int(n_starts) >= 2 and len(Xs) >= K:
+            # Start 2: PC1-quantile laminar initialization (refined by deterministic Lloyd KMeans)
+            Xs_c = Xs - Xs.mean(axis=0, keepdims=True)
+            _, _, Vt1 = np.linalg.svd(Xs_c, full_matrices=False)
+            proj1 = Xs_c @ Vt1[0]
+            if proj1[int(np.argmax(np.abs(proj1)))] < 0.0:
+                proj1 = -proj1
+            q_edges = np.quantile(proj1, np.linspace(0.0, 1.0, K + 1))
+            c_q = np.empty((K, d), dtype=np.float64)
+            for c_i in range(K):
+                m_q = (proj1 >= q_edges[c_i]) & (proj1 <= q_edges[c_i + 1] if c_i == K - 1 else proj1 < q_edges[c_i + 1])
+                c_q[c_i] = Xs[m_q].mean(axis=0) if np.any(m_q) else Xs[c_i % len(Xs)]
+            km_q = KMeans(n_clusters=K, init=c_q, n_init=1, max_iter=30, random_state=0).fit(Xs)
+            inits.append(_assign_centers(km_q.cluster_centers_))
+
+        if int(n_starts) >= 3 and len(Xs) >= K:
+            # Start 3: Deterministic Gonzalez farthest-point k-center initialization (refined by Lloyd KMeans)
+            d_mean = np.sum((Xs - Xs.mean(axis=0, keepdims=True)) ** 2, axis=1)
+            chosen = [int(np.argmax(d_mean))]
+            min_d2 = np.sum((Xs - Xs[chosen[0]]) ** 2, axis=1)
+            for _ in range(1, K):
+                nxt = int(np.argmax(min_d2))
+                chosen.append(nxt)
+                min_d2 = np.minimum(min_d2, np.sum((Xs - Xs[nxt]) ** 2, axis=1))
+            c_fp = Xs[chosen].copy()
+            km_fp = KMeans(n_clusters=K, init=c_fp, n_init=1, max_iter=30, random_state=0).fit(Xs)
+            inits.append(_assign_centers(km_fp.cluster_centers_))
+
+        if int(n_starts) >= 4 and len(Xs) >= K:
+            # Start 4: Lloyd-refined Ward centroids
+            km_w = KMeans(n_clusters=K, init=c_w, n_init=1, max_iter=30, random_state=0).fit(Xs)
+            inits.append(_assign_centers(km_w.cluster_centers_))
+
+        if int(n_starts) >= 5 and len(Xs) >= K and d >= 2:
+            # Start 5: Leading-subspace (top min(4, d) PCs) Ward -> full-space Lloyd refinement
+            Xs_c = Xs - Xs.mean(axis=0, keepdims=True)
+            _, _, Vt_sub = np.linalg.svd(Xs_c, full_matrices=False)
+            d_sub = min(4, Vt_sub.shape[0])
+            P_sub = Xs_c @ Vt_sub[:d_sub].T
+            for j_s in range(d_sub):
+                if P_sub[int(np.argmax(np.abs(P_sub[:, j_s]))), j_s] < 0.0:
+                    P_sub[:, j_s] = -P_sub[:, j_s]
+            lbl_sub = AgglomerativeClustering(n_clusters=K, linkage="ward").fit_predict(P_sub)
+            c_sub = np.array([Xs[lbl_sub == c].mean(axis=0) if np.any(lbl_sub == c) else Xs[c % len(Xs)] for c in range(K)])
+            km_sub = KMeans(n_clusters=K, init=c_sub, n_init=1, max_iter=30, random_state=0).fit(Xs)
+            inits.append(_assign_centers(km_sub.cluster_centers_))
+
+        sum_xx = np.zeros((d, d), dtype=np.float64)
+        for i0 in range(0, N, chunk):
+            Xc = X[i0 : i0 + chunk]
+            sum_xx += Xc.T @ Xc
+        tr_XtX = float(np.trace(sum_xx))
+        eye_d = np.eye(d, dtype=np.float64)
+        has_edges = W_potts.nnz > 0
+        beta_shared: float | None = None
+        const_term = -0.5 * d * np.log(2.0 * np.pi)
+
+        best_E = np.inf
+        best_model: _PottsMRFGMM | None = None
+        best_wss = np.inf
+        best_gmm_ll = -np.inf
+        best_ent = 0.0
+        best_logits: np.ndarray | None = None
+
+        for idx_s, init_lbl in enumerate(inits):
+            resp = np.full((N, K), 0.02 / max(K - 1, 1), dtype=np.float64)
+            resp[np.arange(N), init_lbl] = 0.98
+            for it in range(n_iter):
+                nk = np.maximum(resp.sum(axis=0), 1e-6)
+                pi_k = np.maximum(nk / float(N), 1e-3 / float(K))
+                pi_k /= pi_k.sum()
+                log_pi = np.log(pi_k)[None, :]
+                sum_x = np.zeros((K, d), dtype=np.float64)
+                for i0 in range(0, N, chunk):
+                    sum_x += resp[i0 : i0 + chunk].T @ X[i0 : i0 + chunk]
+                means = sum_x / nk[:, None]
+                S_pool = (sum_xx - (means * nk[:, None]).T @ means) / float(N)
+                S_pool = 0.5 * (S_pool + S_pool.T)
+                tr_avg = max(float(np.trace(S_pool)) / max(d, 1), 1e-8)
+                cov_reg = (1.0 - reg_frac) * S_pool + reg_frac * tr_avg * eye_d
+                L_chol = np.linalg.cholesky(cov_reg + 1e-10 * eye_d)
+                logdet = 2.0 * float(np.sum(np.log(np.diag(L_chol))))
+                W_m = np.linalg.solve(L_chol, means.T).T
+                P_m = np.linalg.solve(L_chol.T, W_m.T)
+                mPm = np.sum(W_m * W_m, axis=1)[None, :]
+                ll = np.empty((N, K), dtype=np.float64)
+                for i0 in range(0, N, chunk):
+                    Xc = X[i0 : i0 + chunk]
+                    W_x = np.linalg.solve(L_chol, Xc.T)
+                    xPx = np.sum(W_x * W_x, axis=0)[:, None]
+                    ll[i0 : i0 + chunk] = const_term - 0.5 * logdet - 0.5 * (xPx + mPm - 2.0 * (Xc @ P_m)) + log_pi
+                if idx_s == 0 and it == 0 and has_edges:
+                    p2 = np.partition(ll, -2, axis=1)
+                    beta_shared = max(1.5, min(8.0, beta_mult * float(np.median(np.maximum(p2[:, -1] - p2[:, -2], 0.0)))))
+                msg = (beta_shared * (W_potts @ resp)) if (has_edges and beta_shared is not None) else 0.0
+                logits = ll + msg
+                logits -= np.max(logits, axis=1, keepdims=True)
+                ex = np.exp(logits)
+                resp_new = ex / np.maximum(ex.sum(axis=1, keepdims=True), 1e-30)
+                max_diff = float(np.max(np.abs(resp_new - resp)))
+                resp = resp_new
+                if max_diff < 1e-3 and it >= 6:
+                    break
+
+            nk = np.maximum(resp.sum(axis=0), 1e-6)
+            pi_k = np.maximum(nk / float(N), 1e-3 / float(K))
+            pi_k /= pi_k.sum()
+            log_pi = np.log(pi_k)[None, :]
+            sum_x = np.zeros((K, d), dtype=np.float64)
+            for i0 in range(0, N, chunk):
+                sum_x += resp[i0 : i0 + chunk].T @ X[i0 : i0 + chunk]
+            means = sum_x / nk[:, None]
+            S_pool = (sum_xx - (means * nk[:, None]).T @ means) / float(N)
+            S_pool = 0.5 * (S_pool + S_pool.T)
+            wss = max(tr_XtX - float(np.sum(nk[:, None] * (means * means))), 1e-12)
+            tr_avg = max(float(np.trace(S_pool)) / max(d, 1), 1e-8)
+            cov_reg = (1.0 - reg_frac) * S_pool + reg_frac * tr_avg * eye_d
+            L_chol = np.linalg.cholesky(cov_reg + 1e-10 * eye_d)
+            logdet = 2.0 * float(np.sum(np.log(np.diag(L_chol))))
+            W_m = np.linalg.solve(L_chol, means.T).T
+            P_m = np.linalg.solve(L_chol.T, W_m.T)
+            mPm = np.sum(W_m * W_m, axis=1)[None, :]
+            ll = np.empty((N, K), dtype=np.float64)
+            for i0 in range(0, N, chunk):
+                Xc = X[i0 : i0 + chunk]
+                W_x = np.linalg.solve(L_chol, Xc.T)
+                xPx = np.sum(W_x * W_x, axis=0)[:, None]
+                ll[i0 : i0 + chunk] = const_term - 0.5 * logdet - 0.5 * (xPx + mPm - 2.0 * (Xc @ P_m)) + log_pi
+            beta_val = float(beta_shared) if (has_edges and beta_shared is not None) else 0.0
+            sp_term = 0.5 * beta_val * float(np.sum(resp * (W_potts @ resp))) if has_edges else 0.0
+            ent = -float(np.sum(resp * np.log(np.maximum(resp, 1e-30))))
+            gmm_ll = float(np.sum(resp * ll))
+            energy = -(gmm_ll + sp_term + ent)
+            if energy < best_E:
+                best_E = energy
+                best_wss = wss
+                best_gmm_ll = gmm_ll
+                best_ent = ent
+                best_model = cls(pi_k, means, cov_reg, beta=beta_val, reg_frac=reg_frac)
+                best_logits = ll + (beta_val * (W_potts @ resp) if has_edges else 0.0)
+
+        assert best_model is not None and best_logits is not None
+        best_model.wss_ = best_wss
+        best_model.gmm_ll_ = best_gmm_ll
+        best_model.ent_ = best_ent
+        # Use predict_spatial for exact fit/transform parity, falling back to exact surjection when exact_k=True
+        if exact_k:
+            domains = _exact_surjection(best_logits, K)
+        else:
+            domains = best_model.predict_spatial(X, W_potts)
+        return best_model, domains
 
 class DomainModel:
     """Unified multi-scale 2D/3D/multi-sample spatial domain & micro-niche model with exact zero-drift transform()."""
@@ -1027,46 +2069,10 @@ class DomainModel:
             return out
 
         def _converged_hmt_svd(matmat_fn, rmatmat_fn, g_dim: int, n_dim: int, k_req: int):
-            """Subspace-converged Halko-Martinsson-Tropp SVD: iterates until kept-rank subspace converges < 1e-5."""
-            rng_svd = np.random.default_rng(self.seed)
-            q_dim = min(k_req + 16, n_dim - 1, g_dim)
-            k_chk = min(24, k_req)
-            Omega = rng_svd.normal(0.0, 1.0, size=(g_dim, q_dim))
-            Q, _ = np.linalg.qr(matmat_fn(Omega), mode="reduced")
-            Q_prev = None
-            B_mat = None
-            for it in range(16):
-                Z_t = rmatmat_fn(Q)
-                if it >= 2:
-                    B_mat = Z_t.T
-                    Ub_c, s_c, Vt_c = np.linalg.svd(B_mat, full_matrices=False)
-                    # Check convergence on the kept-rank (90%-variance, <= 24) signal subspace (not noise tail!)
-                    cum_c = np.cumsum(s_c[:k_req] ** 2) / (np.sum(s_c[:k_req] ** 2) + 1e-12)
-                    r_chk = int(np.clip(np.searchsorted(cum_c, 0.90) + 1, min(6, k_req), k_chk))
-                    Uk = Q @ Ub_c[:, :r_chk]
-                    if Q_prev is not None and Q_prev.shape[1] == r_chk:
-                        proj_ov = np.linalg.svd(Q_prev.T @ Uk, compute_uv=False)
-                        if float(np.min(proj_ov)) >= 1.0 - 1e-6:
-                            return (
-                                (Q @ Ub_c[:, :k_req]).astype(np.float64),
-                                s_c[:k_req].astype(np.float64),
-                                Vt_c[:k_req, :].astype(np.float64),
-                            )
-                    Q_prev = Uk
-                Qz, _ = np.linalg.qr(Z_t, mode="reduced")
-                Q, _ = np.linalg.qr(matmat_fn(Qz), mode="reduced")
-            warnings.warn(
-                "SOLSTICE randomized HMT SVD reached max_iter=16 before subspace overlap tolerance 1e-6; "
-                "large-N/large-G domain assignments may exhibit modest seed variance.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            B_mat = rmatmat_fn(Q).T
-            Ub, s_b, Vt_b = np.linalg.svd(B_mat, full_matrices=False)
-            return (
-                (Q @ Ub[:, :k_req]).astype(np.float64),
-                s_b[:k_req].astype(np.float64),
-                Vt_b[:k_req, :].astype(np.float64),
+            """Exact deterministic cell-side Block-Krylov SVD (zero RNG, row/col/seed invariant at all N)."""
+            ord_k = canonical_cell_order(dec.coords, getattr(dec, "sample_codes", None))
+            return _block_krylov_svd(
+                matmat_fn, rmatmat_fn, n_dim, g_dim, k_req, ord_k, n_steps=8, extra=10
             )
 
         if G_sp <= 2000:
@@ -1144,13 +2150,17 @@ class DomainModel:
                     r_arr = row_idx if row_idx is not None else np.arange(N, dtype=np.int64)
                     Bb = X._raw_block(r_arr, k_sl)
                     lr = X.lam[r_arr]
-                    if not X.per_sample_p:
-                        blk = X._resid_block(Bb, lr, X.p_col_list[0][k_sl])
+                    if isinstance(X, _BetweenPlaceBinary):
+                        blk = X._scaled(Bb, r_arr, k_sl)
+                    elif isinstance(X, _NullCenteredLog1pMatrix):
+                        blk = Bb
+                    elif not X.per_sample_p:
+                        blk = X._resid_block(Bb, lr, X.p_col_list[0][k_sl], X.a_col_list[0][k_sl], X.b_col_list[0][k_sl])
                     else:
                         blk = np.zeros_like(Bb)
                         for s_i, idx_s in enumerate(dec.sample_indices):
                             if len(idx_s) > 0:
-                                blk[idx_s] = X._resid_block(Bb[idx_s], lr[idx_s], X.p_col_list[s_i][k_sl])
+                                blk[idx_s] = X._resid_block(Bb[idx_s], lr[idx_s], X.p_col_list[s_i][k_sl], X.a_col_list[s_i][k_sl], X.b_col_list[s_i][k_sl])
                 elif is_pp:
                     if X.is_sp:
                         if X.X_csc is not None:
@@ -1452,6 +2462,9 @@ class DomainModel:
         if dec_B.G0.nnz == 0:
             return 0.0, 1.0
 
+        if isinstance(X, _BetweenPlaceBinary):
+            X = X.trained_on(idx_B)
+
         try:
             mu_B, keep_B, w_B = self._compute_spatial_gene_weights(dec_B, X, row_idx=idx_B, X_csc=X_csc)
             Z_B, V_r_B, z_rms_B, _, sample_mu_B = self._project_weighted_svd(
@@ -1501,58 +2514,62 @@ class DomainModel:
             MA_cv = Z_A[:, :_CV_MAX_DIMS]
 
         d_cv = MB_cv.shape[1]
-        if dec.n_samples <= 1:
-            sample_slices_A = [np.arange(n_A, dtype=np.int64)]
-            Y_raw = MA_cv - MA_cv.mean(axis=0, keepdims=True)
-        else:
-            sample_slices_A = _group_indices_by_sample(dec.sample_codes[idx_A], dec.n_samples)
-            Y_raw = MA_cv.copy()
-            for ix_sa in sample_slices_A:
-                if len(ix_sa) > 0:
-                    Y_raw[ix_sa] -= Y_raw[ix_sa].mean(axis=0, keepdims=True)
+        one_A = np.ones(n_A, dtype=np.float64)
+        u_A = one_A
+        u_B = np.ones(len(idx_B), dtype=np.float64)
+        counts_gate = isinstance(X, _PoissonPearsonMatrix)
+        if counts_gate:
+            # Undo division by sqrt(depth): undivided linear residuals (X - L * p_g) have exact mean 0 at every depth,
+            # even when cell types of different RNA sizes are mixed across arbitrary spatial capture-efficiency profiles.
+            WV = (w_B[keep_B, None] * V_r_B)[:, :d_cv] / z_rms_B
+            c_all = (mu_B[keep_B] @ WV)[None, :] if (dec.n_samples <= 1 or sample_mu_B is None) else sample_mu_B @ WV
+            s_A = np.zeros(n_A, dtype=np.int64) if len(c_all) == 1 else dec.sample_codes[idx_A]
+            s_B = np.zeros(len(idx_B), dtype=np.int64) if len(c_all) == 1 else dec.sample_codes[idx_B]
+            scale = float(np.sqrt(max(float(np.mean(X.u_row ** 2)), 1e-12)))
+            u_A = X.u_row[idx_A] / scale
+            u_B = X.u_row[idx_B] / scale
+            MA_cv = MA_cv + c_all[s_A]
+            MB_cv = MB_cv + c_all[s_B]
 
-        var_A = float(np.sum(Y_raw ** 2))
+        slices_A = (
+            [np.arange(n_A, dtype=np.int64)]
+            if dec.n_samples <= 1
+            else [ix for ix in _group_indices_by_sample(dec.sample_codes[idx_A], dec.n_samples) if len(ix) > 0]
+        )
+
+        def _center(M: np.ndarray, w: np.ndarray) -> np.ndarray:
+            M_c = M.copy()
+            for ix in slices_A:
+                M_c[ix] -= (w[ix] @ M_c[ix]) / max(float(w[ix].sum()), 1e-12)
+            return M_c
+
+        Y_raw = (MA_cv * u_A[:, None]) if counts_gate else _center(MA_cv, one_A)
+        var_A = float(np.sum(_center(MA_cv, one_A) ** 2))
         if (not np.isfinite(var_A)) or var_A <= 1e-12 * max(n_A, 1) * max(d_cv, 1):
             return 0.0, 1.0
 
-        # Smooth row-wise soft-sphere bounding preserves exact row exchangeability while preventing heavy-tail CLT breakdown
-        Y_A = Y_raw if is_depth_lin else _soft_sphere_center_by_sample(Y_raw, sample_slices_A)
-        CY_list = []
-        for ix_sa in sample_slices_A:
-            if len(ix_sa) >= 2:
-                Ys = Y_A[ix_sa]
-                CY_list.append((ix_sa, Ys.T @ Ys))
-        if not CY_list:
-            return 0.0, 1.0
+        # Smooth row-wise soft-sphere bounding prevents heavy-tail CLT breakdown on non-count inputs
+        Y_A = Y_raw if is_depth_lin else _soft_sphere_center_by_sample(Y_raw, slices_A)
 
-        # Zeroed fold_A rows + denominator mask combined into one resolvent solve per rung
+        # Zeroed fold_A rows + depth-weighted denominator mask combined into one resolvent solve per rung
         M_in = np.zeros((N, d_cv + 1), dtype=np.float64)
-        M_in[idx_B, :d_cv] = MB_cv
-        M_in[idx_B, d_cv] = 1.0
+        M_in[idx_B, :d_cv] = MB_cv * u_B[:, None]
+        M_in[idx_B, d_cv] = u_B ** 2
         cv_tol = 5e-4 if N > 500_000 else 1e-4
 
         def _eval_rung(mult: float) -> tuple[float, float]:
             sol = dec.solve_resolvent(M_in, mult * dec.h0, tol=cv_tol)
-            pred_A = sol[idx_A, :d_cv] / np.maximum(sol[idx_A, d_cv : d_cv + 1], 1e-8)
-            r2 = 1.0 - float(np.sum((MA_cv - pred_A) ** 2)) / var_A
-
-            if dec.n_samples <= 1:
-                P_raw = pred_A - pred_A.mean(axis=0, keepdims=True)
-            else:
-                P_raw = pred_A.copy()
-                for ix_sa in sample_slices_A:
-                    if len(ix_sa) > 0:
-                        P_raw[ix_sa] -= P_raw[ix_sa].mean(axis=0, keepdims=True)
-
-            P_A = P_raw if is_depth_lin else _soft_sphere_center_by_sample(P_raw, sample_slices_A)
-            # Exact finite-sample permutation mean (0) & variance tr((Y^T Y)(P^T P)) / (n_s - 1) per sample
-            T_stat = float(np.sum(Y_A * P_A))
-            V_pi = 0.0
-            for ix_sa, CY in CY_list:
-                Ps = P_A[ix_sa]
-                V_pi += float(np.sum(CY * (Ps.T @ Ps))) / float(len(ix_sa) - 1)
-            z = T_stat / float(np.sqrt(V_pi)) if V_pi > 1e-24 else 0.0
-            return r2, z
+            rate = sol[idx_A, :d_cv] / np.maximum(sol[idx_A, d_cv : d_cv + 1], 1e-8)
+            r2 = 1.0 - float(np.sum((MA_cv - u_A[:, None] * rate) ** 2)) / var_A
+            # Depth-weighted centering ensures sum_{i in A} L_i * P_{A,i} == 0 (exact invariance to p_g estimation error)
+            P_A = _center(rate, u_A ** 2)
+            P_A = P_A if is_depth_lin else _soft_sphere_center_by_sample(P_A, slices_A)
+            # Conditional on fold_B, products q_i = <Y_{A,i}, P_{A,i}> are independent with mean 0 under ANY heteroscedastic depth profile
+            q = np.sum(Y_A * P_A, axis=1)
+            s = float(np.std(q, ddof=1)) if n_A > 2 else 0.0
+            t_val = float(np.mean(q)) * np.sqrt(float(n_A)) / s if s > 1e-24 else 0.0
+            p_val = float(student_t.sf(t_val, n_A - 1))
+            return r2, (float(-ndtri(p_val)) if 0.0 < p_val < 1.0 else t_val)
 
         early_stop_z = None
         if early_stop_p is not None:
@@ -1661,8 +2678,144 @@ class DomainModel:
             break
 
         k_fin = max(2, min(best_k, k_win))
-        gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=k_fin, reg_covar=reg_cov, n_init=8, seed=self.seed, order=order)
-        return k_fin, gmm
+        return k_fin
+
+    def _project_smooth_first_svd(
+        self,
+        dec: SpatialComplex,
+        X: np.ndarray | sp.spmatrix,
+        mu: np.ndarray,
+        keep_sp: np.ndarray,
+        w_g: np.ndarray,
+        lam_smooth: float,
+        ord_c: np.ndarray,
+        X_csc: sp.csc_matrix | None = None,
+        X_csr: sp.csr_matrix | None = None,
+    ) -> tuple[np.ndarray, int, np.ndarray | None]:
+        """Matrix-free Smooth-First Block-Krylov SVD of R_lam(X_w) extracting spatially coherent domain programs."""
+        N = dec.N
+        G = X.shape[1]
+        G_sp = int(np.sum(keep_sp))
+        k_p = min(24, N - 1, G_sp - 1)
+        if k_p < 1:
+            k_p = 1
+        mu_k = mu[keep_sp]
+        w_k = w_g[keep_sp]
+        is_pp = isinstance(X, (_PoissonPearsonMatrix, _BinaryCloglogMatrix))
+        is_sp = (not is_pp) and sp.issparse(X)
+
+        sample_mu_k = None
+        if dec.n_samples > 1:
+            if is_pp:
+                sample_mu_k = X.sample_means_k(dec, keep_sp, row_idx=None)
+            elif is_sp:
+                sample_mu_k = np.zeros((dec.n_samples, G_sp), dtype=np.float64)
+                Xk_tmp = X_csc[:, keep_sp].tocsr() if X_csc is not None else (X_csr if X_csr is not None else X.tocsr())[:, keep_sp]
+                for s_i, idx_s in enumerate(dec.sample_indices):
+                    if len(idx_s) > 0:
+                        sample_mu_k[s_i] = np.asarray(Xk_tmp[idx_s].mean(axis=0), dtype=np.float64).ravel()
+            else:
+                sample_mu_k = np.zeros((dec.n_samples, G_sp), dtype=np.float64)
+                Xk_tmp = np.asarray(X, dtype=np.float64)[:, keep_sp]
+                for s_i, idx_s in enumerate(dec.sample_indices):
+                    if len(idx_s) > 0:
+                        sample_mu_k[s_i] = np.asarray(Xk_tmp[idx_s].mean(axis=0), dtype=np.float64).ravel()
+
+        def _sub_means(M_in: np.ndarray, Vw: np.ndarray) -> np.ndarray:
+            if sample_mu_k is None:
+                return M_in - (mu_k @ Vw)[None, :]
+            return M_in - (sample_mu_k @ Vw)[dec.sample_codes]
+
+        def _rmat_means(U_mat: np.ndarray) -> np.ndarray:
+            if sample_mu_k is None:
+                return np.outer(mu_k, U_mat.sum(axis=0))
+            out = np.zeros((G_sp, U_mat.shape[1]), dtype=np.float64)
+            for s_i, idx_s in enumerate(dec.sample_indices):
+                if len(idx_s) > 0:
+                    out += np.outer(sample_mu_k[s_i], U_mat[idx_s].sum(axis=0))
+            return out
+
+        M_diag = dec.M_diag
+        inv_M = 1.0 / np.maximum(M_diag, 1e-12)
+        if is_pp:
+            def raw_mm(V_mat: np.ndarray) -> np.ndarray:
+                Vw = V_mat * w_k[:, None]
+                return _sub_means(X.matmat_k(Vw, keep_sp, row_idx=None), Vw)
+            def raw_rmm(U_mat: np.ndarray) -> np.ndarray:
+                return (X.rmatmat_k(U_mat, keep_sp, row_idx=None) - _rmat_means(U_mat)) * w_k[:, None]
+        elif is_sp:
+            Xk_csr = X_csc[:, keep_sp].tocsr() if X_csc is not None else (X_csr if X_csr is not None else X.tocsr())[:, keep_sp]
+            def raw_mm(V_mat: np.ndarray) -> np.ndarray:
+                Vw = V_mat * w_k[:, None]
+                return _sub_means(np.asarray(Xk_csr @ Vw, dtype=np.float64), Vw)
+            def raw_rmm(U_mat: np.ndarray) -> np.ndarray:
+                return (np.asarray(Xk_csr.T @ U_mat, dtype=np.float64) - _rmat_means(U_mat)) * w_k[:, None]
+        else:
+            r_chunk = max(1, int(_ROW_CHUNK_ELEMS // max(G, 1)))
+            def raw_mm(V_mat: np.ndarray) -> np.ndarray:
+                Vw = V_mat * w_k[:, None]
+                WV_full = np.zeros((G, V_mat.shape[1]), dtype=np.float64)
+                WV_full[keep_sp] = Vw
+                out = np.empty((N, V_mat.shape[1]), dtype=np.float64)
+                for i0 in range(0, N, r_chunk):
+                    i1 = min(N, i0 + r_chunk)
+                    out[i0:i1] = np.asarray(X[i0:i1], dtype=np.float64) @ WV_full
+                return _sub_means(out, Vw)
+            def raw_rmm(U_mat: np.ndarray) -> np.ndarray:
+                acc = np.zeros((G, U_mat.shape[1]), dtype=np.float64)
+                for i0 in range(0, N, r_chunk):
+                    i1 = min(N, i0 + r_chunk)
+                    acc += np.asarray(X[i0:i1], dtype=np.float64).T @ U_mat[i0:i1]
+                return (acc[keep_sp] - _rmat_means(U_mat)) * w_k[:, None]
+
+        # Operator A = R_lam @ X_w; adjoint A^T = X_w^T @ R_lam^T where R_lam^T U = M * R_lam(M^-1 U)
+        def sf_mm(V_mat: np.ndarray) -> np.ndarray:
+            return dec.solve_resolvent(raw_mm(V_mat), lam=lam_smooth)
+
+        def sf_rmm(U_mat: np.ndarray) -> np.ndarray:
+            RtU = M_diag[:, None] * dec.solve_resolvent(U_mat * inv_M[:, None], lam=lam_smooth)
+            return raw_rmm(RtU)
+
+        U_sf, s_sf, Vt_sf = _block_krylov_svd(sf_mm, sf_rmm, N, G_sp, k_p, ord_c, n_steps=6, extra=8)
+        U_sf, Vt_sf = svd_flip(U_sf, Vt_sf, u_based_decision=False)
+        cum = np.cumsum(s_sf ** 2) / (np.sum(s_sf ** 2) + 1e-12)
+        r_cap = int(np.clip(np.searchsorted(cum, 0.90) + 1, 1, min(18, k_p)))
+        V_cand = Vt_sf[:r_cap].T.copy()
+        # Prune pure-noise smoothed bulk directions via exact raw-projection lag-1 Moran's I significance
+        # against the Bonferroni graph null threshold norm.isf(_NULL_ALPHA / (N * k_p)) (always keeping >= 1 PC).
+        if r_cap > 1 and dec.E > 0:
+            Z_raw_c = raw_mm(V_cand)
+            Z_raw_c = Z_raw_c - Z_raw_c.mean(axis=0, keepdims=True)
+            G0 = dec.G0
+            Gs = 0.5 * (G0 + G0.T)
+            se_g0 = float(np.sqrt(2.0 * float(Gs.multiply(Gs).sum())) / max(N, 1))
+            z_crit = float(-ndtri(_NULL_ALPHA / max(float(N) * float(k_p), 2.0)))
+            num_m = np.sum(Z_raw_c * (G0 @ Z_raw_c), axis=0)
+            den_m = np.maximum(np.sum(Z_raw_c * Z_raw_c, axis=0), 1e-12)
+            z_moran = (num_m / den_m) / max(se_g0, 1e-12)
+            keep_m = np.flatnonzero(z_moran > z_crit)
+            if len(keep_m) == 0:
+                keep_m = np.array([int(np.argmax(z_moran))], dtype=np.int64)
+            V_sf = V_cand[:, keep_m].copy()
+            r_sf = int(V_sf.shape[1])
+        else:
+            V_sf = V_cand
+            r_sf = int(r_cap)
+        return V_sf, r_sf, sample_mu_k
+
+    @staticmethod
+    def _compute_charbonnier_edges(dec: SpatialComplex, U_ref: np.ndarray) -> np.ndarray:
+        """Scale-invariant Charbonnier edge integrity v_edge in (0, 1] from a smoothed field."""
+        if dec.E == 0:
+            return np.ones(0, dtype=np.float64)
+        rms = float(np.sqrt(np.mean(np.sum(U_ref * U_ref, axis=1)))) + 1e-12
+        Un = U_ref / rms
+        u_e, v_e = dec.edges[:, 0], dec.edges[:, 1]
+        j2 = np.sum((Un[u_e] - Un[v_e]) ** 2, axis=1)
+        med = float(np.median(j2)) + 1e-12
+        q75 = float(np.percentile(j2, 75)) + 1e-12
+        crit = med + 4.0 * max(q75 - med, 1e-12)
+        return (1.0 / np.sqrt(1.0 + np.maximum(0.0, j2 / crit - 1.0))).astype(np.float64)
 
     def fit(
         self,
@@ -1678,36 +2831,54 @@ class DomainModel:
         use_count_model = bool(_allow_count_model and is_raw_integer_counts(X))
         use_binary_model = bool(_allow_count_model and (not use_count_model) and is_binary_count_matrix(X))
         if use_count_model:
-            X_work = _PoissonPearsonMatrix(X, dec.sample_indices)
-            self._count_model_pg = X_work.p_g_global.copy()
+            X_work = _NullCenteredLog1pMatrix(X, dec.sample_indices, dec=dec)
+            self._count_model_pg = X_work.p_g.copy()
+            self._count_model_ag = X_work.alpha_g.copy()
+            self._count_model_L_med = float(X_work.L_med)
+            self._count_model_L_grid = X_work.L_grid.copy()
+            self._count_model_E_grid = X_work.E_grid.copy()
             self._count_model_L_bar = float(X_work.L_bar_global)
-            self._count_model_w_L = float(X_work.w_L_global)
+            self._count_model_w_L = 1.0
             self._binary_model_pg = None
+            self._binary_model_ag = None
+            self._binary_model_bg = None
             X_csc = None
             X_csr = None
         elif use_binary_model:
-            X_work = _BinaryCloglogMatrix(X, dec.sample_indices)
+            X_work = _BinaryCloglogMatrix(X, dec.sample_indices, dec=dec)
             self._count_model_pg = None
+            self._count_model_ag = None
+            self._count_model_L_med = None
+            self._count_model_L_grid = None
+            self._count_model_E_grid = None
             self._count_model_L_bar = None
             self._count_model_w_L = None
             self._binary_model_pg = X_work.p_g_global.copy()
+            self._binary_model_ag = X_work.a_g_global.copy()
+            self._binary_model_bg = X_work.b_g_global.copy()
             X_csc = None
             X_csr = None
         else:
             X_work = X
             self._count_model_pg = None
+            self._count_model_ag = None
+            self._count_model_L_med = None
+            self._count_model_L_grid = None
+            self._count_model_E_grid = None
             self._count_model_L_bar = None
             self._count_model_w_L = None
             self._binary_model_pg = None
+            self._binary_model_ag = None
+            self._binary_model_bg = None
             is_sp = sp.issparse(X)
             X_csr = X.tocsr() if is_sp else None
             X_csc = X.tocsc() if (is_sp and dec.N <= 5_000) else None
+
         mu, keep_sp, w_g = self._compute_spatial_gene_weights(dec, X_work, X_csc=X_csc)
         Z_lin, V_r, z_rms, r_use = self._project_weighted_svd(dec, X_work, mu, keep_sp, w_g, X_csc=X_csc)
 
         g0Z = dec.G0 @ Z_lin
         lag1_Z = float(np.sum(Z_lin * g0Z) / max(np.sum(Z_lin ** 2), 1e-12))
-        lag1_pos = max(0.0, lag1_Z)
         kme_w = float(max(0.0, 1.0 - lag1_Z) ** 2)
 
         rff = fit_kme_rff_lift(Z_lin, seed=self.seed, order=cell_order)
@@ -1720,7 +2891,6 @@ class DomainModel:
         fold_A = self._make_cv_split(dec)
         lam_ratio, best_r2_cv, has_cv_var = self._select_cv_scale(dec, M_lift, fold_A=fold_A)
         lam_star = lam_ratio * dec.h0
-        U_at, U_h1, v_edge, U_bv_raw = self._spherical_charbonnier_at(dec, M_lift, lam_star)
 
         G_bg = dec.solve_resolvent(M_lift, lam=max(2.0 * dec.h0, lam_star))
         niche_score = np.linalg.norm(M_lift - G_bg, axis=1)
@@ -1730,59 +2900,132 @@ class DomainModel:
         k_pos = max(0.0, kurt_Z)
         gamma_tail = (k_pos ** 2) / (k_pos ** 2 + 36.0)
 
-        Z_sph = _hemisphere_lift(Z_lin, 1.0)
-        w_self = float(lag1_pos + (1.0 - lag1_pos) * gamma_tail)
-        F_uni = np.hstack([U_at, w_self * Z_sph])
-        self._f_rms = float(np.sqrt(np.mean(np.sum(F_uni * F_uni, axis=1)))) + 1e-12
-        F_uni = _hemisphere_lift(F_uni, self._f_rms)
+        # Smooth-First Block-Krylov SVD: learn top spatially coherent gene programs directly on R_lam*(X_w)
+        V_sf, r_sf, sample_mu_sf = self._project_smooth_first_svd(
+            dec, X_work, mu, keep_sp, w_g, lam_star, cell_order, X_csc=X_csc, X_csr=X_csr
+        )
+        Z_sf = self._project_rows_linear(
+            X_work,
+            np.arange(N, dtype=np.int64),
+            keep_sp,
+            w_g,
+            V_sf,
+            mu,
+            1.0,
+            dec.n_samples,
+            dec.sample_codes if dec.n_samples > 1 else None,
+            sample_mu_sf,
+            X_csr=X_csr,
+        )
 
-        if F_uni.shape[1] > 24:
-            self._f_mean = F_uni.mean(axis=0)
-            Fc = F_uni - self._f_mean[None, :]
-            C_fc = Fc.T @ Fc
-            C_fc = 0.5 * (C_fc + C_fc.T)
-            ev_fc, evec_fc = np.linalg.eigh(C_fc)
-            ord_fc = np.argsort(ev_fc)[::-1][:24]
-            vtf = evec_fc[:, ord_fc].T.copy()
-            for j_c in range(vtf.shape[0]):
-                im_c = int(np.argmax(np.abs(vtf[j_c])))
-                if vtf[j_c, im_c] < 0.0:
-                    vtf[j_c] *= -1.0
-            self._f_proj = vtf.T
-            F_clust = Fc @ self._f_proj
+        empty_fit = (row_tie <= 0.0) if use_count_model else np.zeros(N, dtype=bool)
+        if use_count_model:
+            s_exp = X_work.u_row / np.sqrt(max(float(X_work.L_bar_global), 1e-12))
+            R_p = dec.solve_resolvent(np.hstack([s_exp[:, None] * Z_sf, s_exp[:, None]]), lam=lam_star)
+            u_h1_rate = R_p[:, :-1] / np.maximum(R_p[:, -1:], 1e-3)
         else:
-            F_clust = F_uni
-            self._f_proj = None
-            self._f_mean = None
+            s_exp = None
+            u_h1_rate = dec.solve_resolvent(Z_sf, lam=lam_star)
 
-        tr_idx = cell_order[np.linspace(0, N - 1, 25_000, dtype=np.int64)] if N > 25_000 else cell_order
-        tr_avg = float(np.mean(np.var(F_clust[tr_idx], axis=0)))
-        reg_cov = max(1e-6, gamma_tail * tr_avg)
+        # O(N) Anisotropic Structure-Tensor Steered Resolvent
+        lam_tensor = max(2.5 * dec.h0, 1.5 * lam_star)
+        aniso_fac, _, _ = _structure_tensor_and_m2(dec, u_h1_rate, lam_tensor, cell_order, compute_m2=False)
+        v_charb = self._compute_charbonnier_edges(dec, u_h1_rate)
+        w_aniso = dec.star1 * np.maximum(aniso_fac * (v_charb ** 2), 1e-2) if dec.E > 0 else np.ones(0, dtype=np.float64)
+        lam_aniso = 2.5 * lam_star
+
+        if dec.E > 0:
+            if use_count_model:
+                R_an = dec.solve_resolvent(
+                    np.hstack([s_exp[:, None] * Z_sf, s_exp[:, None]]),
+                    lam=lam_aniso,
+                    w_override=w_aniso,
+                )
+                u_bv_rate = R_an[:, :-1] / np.maximum(R_an[:, -1:], 1e-3)
+            else:
+                u_bv_rate = dec.solve_resolvent(Z_sf, lam=lam_aniso, w_override=w_aniso)
+        else:
+            u_bv_rate = u_h1_rate.copy()
+
+        self._u_rate_rms = float(np.sqrt(np.mean(np.sum(u_bv_rate * u_bv_rate, axis=1)))) + 1e-12
+        emb_h1 = u_h1_rate.copy()
+        emb_bv = _hemisphere_lift(u_bv_rate, self._u_rate_rms)
+        if np.any(empty_fit):
+            emb_h1[empty_fit] = 0.0
+            emb_bv[empty_fit] = 0.0
+
+        # M2 Traceless Normal-Gradient Rayleigh Pencil on anisotropic field
+        P_n, p_mean, p_rms = _norm_center_rows(u_bv_rate)
+        af2, T_m2, lmax_m2 = _structure_tensor_and_m2(dec, P_n, lam_tensor, cell_order, compute_m2=True)
+        if T_m2.shape[1] > 0:
+            Z_tn, ztn_mean, ztn_rms = _norm_center_rows(P_n @ T_m2)
+            w_t = 1.5 * float(np.sqrt(max(lmax_m2, 0.0) / max(1.0 + (1.0 - lmax_m2), 1e-6)))
+            F_pre = np.hstack([P_n, w_t * Z_tn])
+            edge_src = Z_tn
+        else:
+            ztn_mean = np.zeros(0, dtype=np.float64)
+            ztn_rms = 1.0
+            w_t = 0.0
+            F_pre = P_n
+            edge_src = P_n
+
+        F_clust, f_clust_mean, f_clust_rms = _norm_center_rows(F_pre)
+        v_edge = (
+            np.sqrt(np.maximum(af2 * (self._compute_charbonnier_edges(dec, edge_src) ** 2), 1e-2))
+            if dec.E > 0
+            else np.ones(0, dtype=np.float64)
+        )
+        W_potts = _build_potts_adjacency(dec, v_edge=v_edge)
+        reg_frac = 0.20
 
         cv_zstat: float | None = None
         cv_pval: float | None = None
+
         if n_domains is not None:
             k_best = int(n_domains)
-            gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=k_best, reg_covar=reg_cov, n_init=8, seed=self.seed, order=cell_order)
+            gmm, domains = _PottsMRFGMM.fit_spatial(
+                F_clust, n_components=k_best, W_potts=W_potts, reg_frac=reg_frac,
+                order=cell_order, exact_k=True, seed=self.seed, n_starts=5,
+            )
+            dom_ps = gmm.predict_spatial(F_clust, W_potts)
+            if len(np.unique(dom_ps)) == k_best:
+                domains = dom_ps
+            k_best = int(len(np.unique(domains)))
         elif not has_cv_var:
             cv_zstat, cv_pval = 0.0, 1.0
             k_best = 1
-            gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=1, reg_covar=reg_cov, n_init=1, seed=self.seed, order=cell_order)
+            gmm, domains = _PottsMRFGMM.fit_spatial(
+                F_clust, n_components=1, W_potts=W_potts, reg_frac=reg_frac,
+                order=cell_order, exact_k=False, seed=self.seed, n_starts=1,
+            )
         else:
+            X_null_gate = _PoissonPearsonMatrix(X, dec.sample_indices) if use_count_model else X_work
+            if use_binary_model:
+                X_null_gate = _BetweenPlaceBinary(X_work, dec)
             cv_zstat, cv_pval = self._test_spatial_null_crossfit(
-                dec, X_work, fold_A, alpha=_NULL_ALPHA, X_csc=X_csc, X_csr=X_csr
+                dec, X_null_gate, fold_A, alpha=_NULL_ALPHA,
+                X_csc=None if use_count_model else X_csc,
+                X_csr=None if use_count_model else X_csr,
             )
             if cv_pval >= _NULL_ALPHA:
                 k_best = 1
-                gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=1, reg_covar=reg_cov, n_init=1, seed=self.seed, order=cell_order)
+                gmm, domains = _PottsMRFGMM.fit_spatial(
+                    F_clust, n_components=1, W_potts=W_potts, reg_frac=reg_frac,
+                    order=cell_order, exact_k=False, seed=self.seed, n_starts=1,
+                )
             else:
-                k_best, gmm = self._select_auto_k_uncapped(F_clust, reg_cov, order=cell_order)
-
-        lam_post_ratio = float((1.0 - gamma_tail) * max(0.1, 1.0 - lag1_pos))
-        prob = gmm.predict_proba(F_clust)
-        w_bv = dec.star1 * np.maximum(v_edge ** 2, 1e-2)
-        prob_sm = dec.solve_resolvent(prob, lam=lam_post_ratio * dec.h0, w_override=w_bv) if (k_best > 1 and lam_post_ratio > 1e-3) else prob
-        domains = np.argmax(prob_sm, axis=1).astype(np.int64)
+                reg_cov = max(float(np.mean(np.var(F_clust, axis=0))) * reg_frac, 1e-4)
+                k_sel = self._select_auto_k_uncapped(F_clust, reg_cov, order=cell_order)
+                gmm, best_dom_raw = _PottsMRFGMM.fit_spatial(
+                    F_clust, n_components=k_sel, W_potts=W_potts, reg_frac=reg_frac,
+                    order=cell_order, exact_k=False, seed=self.seed, n_starts=5,
+                )
+                dom_ps = gmm.predict_spatial(F_clust, W_potts)
+                if len(np.unique(dom_ps)) >= len(np.unique(best_dom_raw)):
+                    best_dom_raw = dom_ps
+                domains, k_best = self._apply_disconnected_component_gate(
+                    dec, X, best_dom_raw, use_count_model=use_count_model, use_binary_model=use_binary_model,
+                )
 
         self.mu = mu
         self.keep_sp = keep_sp
@@ -1790,9 +3033,11 @@ class DomainModel:
         self.V_r = V_r
         self.z_rms = z_rms
         self.r_use = r_use
+        self.V_sf = V_sf
+        self.r_sf = r_sf
         self.kme_w = kme_w
-        self.w_self = w_self
-        self.lam_post_ratio = lam_post_ratio
+        self.w_self = 0.0
+        self.lam_post_ratio = float(gmm.beta_)
         self.kurt_Z = kurt_Z
         self.gamma_tail = gamma_tail
         self.r2_cv = best_r2_cv
@@ -1803,29 +3048,18 @@ class DomainModel:
         self.phi_rms = phi_rms
         self.lam_ratio = lam_ratio
         self.gmm = gmm
-        if use_count_model:
-            empty_fit = row_tie <= 0.0
-            s_exp = X_work.u_row / np.sqrt(max(float(X_work.L_bar_global), 1e-12))
-            s_h1 = np.maximum(dec.solve_resolvent(s_exp, lam=lam_star), 1e-3)
-            emb_h1 = U_h1[:, :r_use] / s_h1[:, None]
-            if dec.E > 0:
-                s_bv = np.maximum(dec.solve_resolvent(s_exp, lam=lam_star, w_override=w_bv), 1e-3)
-                emb_bv_lin = U_bv_raw[:, :r_use] / s_bv[:, None]
-            else:
-                emb_bv_lin = emb_h1
-            if np.any(empty_fit):
-                emb_h1[empty_fit] = 0.0
-                emb_bv_lin[empty_fit] = 0.0
-            self._u_rate_rms = float(np.sqrt(np.mean(np.sum(emb_h1 * emb_h1, axis=1)))) + 1e-12
-            emb_bv = _hemisphere_lift(emb_bv_lin, self._u_rate_rms)
-            if np.any(empty_fit):
-                emb_bv[empty_fit] = 0.0
-        else:
-            self._u_rate_rms = None
-            emb_bv = U_at
-            emb_h1 = U_h1
-
         self.n_domains = k_best
+        self._p_mean = p_mean
+        self._p_rms = p_rms
+        self._t_m2 = T_m2
+        self._ztn_mean = ztn_mean
+        self._ztn_rms = ztn_rms
+        self._w_t = w_t
+        self._lmax_m2 = lmax_m2
+        self._f_clust_mean = f_clust_mean
+        self._f_clust_rms = f_clust_rms
+        self._fit_exact_k = bool(n_domains is not None)
+        self._sample_mu_sf = sample_mu_sf if dec.n_samples > 1 else None
         self.fitted = True
 
         return DomainResult(
@@ -1840,61 +3074,110 @@ class DomainModel:
             lam_ratio=lam_ratio,
         )
 
-    def _project_expression_only(
-        self, X_new: np.ndarray | sp.spmatrix, dec_new: SpatialComplex | None = None
+    def _project_with_basis(
+        self,
+        X_new: np.ndarray | sp.spmatrix,
+        V_basis: np.ndarray,
+        scale_div: float,
+        dec_new: SpatialComplex | None = None,
     ) -> np.ndarray:
         mu_k = self.mu[self.keep_sp]
         w_k = self.w_g[self.keep_sp]
+        WV = w_k[:, None] * V_basis
         bpg_fit = getattr(self, "_binary_model_pg", None)
+        bag_fit = getattr(self, "_binary_model_ag", None)
+        bbg_fit = getattr(self, "_binary_model_bg", None)
         if bpg_fit is not None:
-            WV = w_k[:, None] * self.V_r
             if dec_new is not None:
-                X_bm = _BinaryCloglogMatrix(X_new, dec_new.sample_indices, p_g_fixed=None)
+                X_bm = _BinaryCloglogMatrix(X_new, dec_new.sample_indices, p_g_fixed=None, dec=dec_new)
                 proj = X_bm.matmat_k(WV, self.keep_sp, row_idx=None)
                 for idx_s in dec_new.sample_indices:
                     proj[idx_s] -= proj[idx_s].mean(axis=0, keepdims=True)
-                return proj / self.z_rms
+                return proj / scale_div
             s_idx = [np.arange(X_new.shape[0], dtype=np.int64)]
-            X_bm = _BinaryCloglogMatrix(X_new, s_idx, p_g_fixed=bpg_fit)
+            X_bm = _BinaryCloglogMatrix(X_new, s_idx, p_g_fixed=bpg_fit, a_g_fixed=bag_fit, b_g_fixed=bbg_fit)
             proj = X_bm.matmat_k(WV, self.keep_sp, row_idx=None)
-            return (proj - (mu_k @ WV)[None, :]) / self.z_rms
+            return (proj - (mu_k @ WV)[None, :]) / scale_div
         pg_fit = getattr(self, "_count_model_pg", None)
         if pg_fit is not None:
-            WV = w_k[:, None] * self.V_r
             if dec_new is not None:
-                # Mirror multi-sample fit(): compute per-sample EB library sizes and per-sample proportions
-                X_pp = _PoissonPearsonMatrix(X_new, dec_new.sample_indices, p_g_fixed=None)
-                proj = X_pp.matmat_k(WV, self.keep_sp, row_idx=None)
+                X_nb = _NullCenteredLog1pMatrix(X_new, dec_new.sample_indices, dec=dec_new)
+                proj = X_nb.matmat_k(WV, self.keep_sp, row_idx=None)
                 for idx_s in dec_new.sample_indices:
                     proj[idx_s] -= proj[idx_s].mean(axis=0, keepdims=True)
-                return proj / self.z_rms
+                return proj / scale_div
             s_idx = [np.arange(X_new.shape[0], dtype=np.int64)]
-            X_pp = _PoissonPearsonMatrix(
-                X_new, s_idx,
+            X_nb = _NullCenteredLog1pMatrix(
+                X_new,
+                s_idx,
                 p_g_fixed=pg_fit,
-                L_bar_fixed=getattr(self, "_count_model_L_bar", None),
-                w_L_fixed=getattr(self, "_count_model_w_L", None),
+                alpha_g_fixed=getattr(self, "_count_model_ag", None),
+                L_med_fixed=getattr(self, "_count_model_L_med", None),
+                L_grid_fixed=getattr(self, "_count_model_L_grid", None),
+                E_grid_fixed=getattr(self, "_count_model_E_grid", None),
             )
-            proj = X_pp.matmat_k(WV, self.keep_sp, row_idx=None)
-            return (proj - (mu_k @ WV)[None, :]) / self.z_rms
+            proj = X_nb.matmat_k(WV, self.keep_sp, row_idx=None)
+            return (proj - (mu_k @ WV)[None, :]) / scale_div
         if dec_new is not None:
-            WV = w_k[:, None] * self.V_r
             if sp.issparse(X_new):
                 Xk = X_new.tocsc()[:, self.keep_sp]
                 proj = np.asarray(Xk @ WV, dtype=np.float64)
             else:
                 Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
                 proj = Xk @ WV
-            # Mirror fit(): multi-sample models are learned on per-sample-centered expression.
             for idx_s in dec_new.sample_indices:
                 proj[idx_s] -= proj[idx_s].mean(axis=0, keepdims=True)
-            return proj / self.z_rms
+            return proj / scale_div
         if sp.issparse(X_new):
             Xk = X_new.tocsc()[:, self.keep_sp]
-            WV = w_k[:, None] * self.V_r
-            return (np.asarray(Xk @ WV, dtype=np.float64) - (mu_k @ WV)[None, :]) / self.z_rms
+            return (np.asarray(Xk @ WV, dtype=np.float64) - (mu_k @ WV)[None, :]) / scale_div
         Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
-        return (((Xk - mu_k[None, :]) * w_k[None, :]) @ self.V_r) / self.z_rms
+        return (((Xk - mu_k[None, :]) * w_k[None, :]) @ V_basis) / scale_div
+
+    def _project_expression_only(
+        self, X_new: np.ndarray | sp.spmatrix, dec_new: SpatialComplex | None = None
+    ) -> np.ndarray:
+        return self._project_with_basis(X_new, self.V_r, self.z_rms, dec_new=dec_new)
+
+    def _apply_disconnected_component_gate(
+        self,
+        dec: SpatialComplex,
+        X_raw: np.ndarray | sp.spmatrix,
+        domains_in: np.ndarray,
+        use_count_model: bool,
+        use_binary_model: bool,
+    ) -> tuple[np.ndarray, int]:
+        """Per-connected-component K=1 spatial null gate for single-sample multi-component graphs (zero touch when n_cc==1 or n_samples>1)."""
+        dom_c = np.asarray(domains_in, dtype=np.int64).copy()
+        if dec.n_samples <= 1 and dec.E > 0 and len(np.unique(dom_c)) > 1:
+            n_cc_g, cc_g = sp.csgraph.connected_components(dec.G0, directed=False)
+            if n_cc_g > 1:
+                X_row_src = X_raw.tocsr() if sp.issparse(X_raw) else np.asarray(X_raw)
+                for c_id in range(n_cc_g):
+                    idx_cc = np.flatnonzero(cc_g == c_id)
+                    if len(idx_cc) < 32 or len(np.unique(dom_c[idx_cc])) <= 1:
+                        continue
+                    dec_cc = SpatialComplex(dec.coords[idx_cc], device=dec.device, seed=self.seed)
+                    if dec_cc.E == 0:
+                        continue
+                    fold_cc = self._make_cv_split(dec_cc)
+                    X_cc_raw = X_row_src[idx_cc]
+                    if use_count_model:
+                        X_cc_gate = _PoissonPearsonMatrix(X_cc_raw, dec_cc.sample_indices)
+                    elif use_binary_model:
+                        X_cc_gate = _BetweenPlaceBinary(
+                            _BinaryCloglogMatrix(X_cc_raw, dec_cc.sample_indices), dec_cc
+                        )
+                    else:
+                        X_cc_gate = X_cc_raw
+                    _, p_cc = self._test_spatial_null_crossfit(
+                        dec_cc, X_cc_gate, fold_cc, alpha=_NULL_ALPHA,
+                        X_csc=None, X_csr=None,
+                    )
+                    if p_cc >= _NULL_ALPHA:
+                        dom_c[idx_cc] = int(np.bincount(dom_c[idx_cc]).argmax())
+        uniq_c, inv_c = np.unique(dom_c, return_inverse=True)
+        return inv_c.astype(np.int64), int(len(uniq_c))
 
     def transform(
         self,
@@ -1909,33 +3192,50 @@ class DomainModel:
             raise ValueError(f"X_new has {X_new.shape[1]} genes, expected {len(self.mu)} from fit().")
 
         N_new = X_new.shape[0]
-        Z_lin = self._project_expression_only(X_new, dec_new if center_samples else None)
+        dec_center = dec_new if center_samples else None
+        Z_lin = self._project_with_basis(X_new, self.V_r, self.z_rms, dec_new=dec_center)
+        Z_sf = self._project_with_basis(X_new, self.V_sf, 1.0, dec_new=dec_center)
+
         phi_new = (transform_kme_rff(Z_lin, self.rff) - self.phi_mean[None, :]) / self.phi_rms
         M_lift = np.hstack([Z_lin, self.kme_w * phi_new])
+        use_count_model = self._count_model_pg is not None
+
+        if use_count_model:
+            lib_raw_n = np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel()
+            empty_n = lib_raw_n <= 0.0
+            s_exp_n = np.where(
+                empty_n,
+                0.0,
+                np.sqrt(np.maximum(lib_raw_n, 0.0) / max(float(self._count_model_L_bar), 1e-12)),
+            )
+        else:
+            lib_raw_n = np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel()
+            empty_n = np.zeros(N_new, dtype=bool)
+            s_exp_n = None
+
+        def _build_f_clust(u_rate: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            P_n = (u_rate - self._p_mean[None, :]) / self._p_rms
+            if self._t_m2.shape[1] > 0:
+                Z_tn = ((P_n @ self._t_m2) - self._ztn_mean[None, :]) / self._ztn_rms
+                F_pre = np.hstack([P_n, self._w_t * Z_tn])
+                edge_src = Z_tn
+            else:
+                F_pre = P_n
+                edge_src = P_n
+            F_c = (F_pre - self._f_clust_mean[None, :]) / self._f_clust_rms
+            return F_c, edge_src
 
         if dec_new is None:
-            U_h1 = M_lift.copy()
-            U_at = _hemisphere_lift(U_h1, getattr(self, '_u_rms', 1.0))
             v_edge = np.ones(0, dtype=np.float64)
             niche_score = np.zeros(N_new, dtype=np.float64)
-            Z_sph = _hemisphere_lift(Z_lin, 1.0)
-            F_uni = np.hstack([U_at, self.w_self * Z_sph])
-            F_uni = _hemisphere_lift(F_uni, getattr(self, '_f_rms', 1.0))
-            F_clust = (F_uni - self._f_mean[None, :]) @ self._f_proj if self._f_proj is not None else F_uni
+            emb_h1_n = Z_sf.copy()
+            if np.any(empty_n):
+                emb_h1_n[empty_n] = 0.0
+            emb_bv_n = _hemisphere_lift(emb_h1_n, self._u_rate_rms)
+            if np.any(empty_n):
+                emb_bv_n[empty_n] = 0.0
+            F_clust, _ = _build_f_clust(emb_h1_n)
             domains = self.gmm.predict(F_clust).astype(np.int64)
-            if self._count_model_pg is not None and getattr(self, "_u_rate_rms", None) is not None:
-                lib_raw = np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel()
-                empty_mask = lib_raw <= 0.0
-                lib_n = np.maximum(lib_raw, 1e-12)
-                s_exp_n = np.sqrt(lib_n / max(float(self._count_model_L_bar), 1e-12))
-                emb_h1_n = Z_lin / np.maximum(s_exp_n, 1e-3)[:, None]
-                if np.any(empty_mask):
-                    emb_h1_n[empty_mask] = 0.0
-                emb_bv_n = _hemisphere_lift(emb_h1_n, self._u_rate_rms)
-                if np.any(empty_mask):
-                    emb_bv_n[empty_mask] = 0.0
-            else:
-                emb_bv_n, emb_h1_n = U_at, U_h1
             return DomainResult(
                 domains=domains,
                 embedding_bv=emb_bv_n,
@@ -1948,42 +3248,60 @@ class DomainModel:
                 lam_ratio=self.lam_ratio,
             )
 
+        cell_order_n = canonical_cell_order(dec_new.coords, dec_new.sample_codes, tie_key=lib_raw_n)
         lam_star = self.lam_ratio * dec_new.h0
-        U_at, U_h1, v_edge, U_bv_raw_n = self._spherical_charbonnier_at(dec_new, M_lift, lam_star, s_u_fixed=getattr(self, '_u_rms', 1.0))
-
         G_bg = dec_new.solve_resolvent(M_lift, lam=max(2.0 * dec_new.h0, lam_star))
         niche_score = np.linalg.norm(M_lift - G_bg, axis=1)
 
-        Z_sph = _hemisphere_lift(Z_lin, 1.0)
-        F_uni = np.hstack([U_at, self.w_self * Z_sph])
-        F_uni = _hemisphere_lift(F_uni, getattr(self, '_f_rms', 1.0))
-
-        F_clust = (F_uni - self._f_mean[None, :]) @ self._f_proj if self._f_proj is not None else F_uni
-        prob = self.gmm.predict_proba(F_clust)
-        w_bv = dec_new.star1 * np.maximum(v_edge ** 2, 1e-2)
-        prob_sm = dec_new.solve_resolvent(prob, lam=self.lam_post_ratio * dec_new.h0, w_override=w_bv) if (self.n_domains > 1 and self.lam_post_ratio > 1e-3) else prob
-        domains = np.argmax(prob_sm, axis=1).astype(np.int64)
-
-        if self._count_model_pg is not None and getattr(self, "_u_rate_rms", None) is not None:
-            lib_raw_n = np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel()
-            empty_n = lib_raw_n <= 0.0
-            lib_n = np.maximum(lib_raw_n, 1e-12)
-            s_exp_n = np.sqrt(lib_n / max(float(self._count_model_L_bar), 1e-12))
-            s_h1_n = np.maximum(dec_new.solve_resolvent(s_exp_n, lam=lam_star), 1e-3)
-            emb_h1_n = U_h1[:, :self.r_use] / s_h1_n[:, None]
-            if dec_new.E > 0:
-                s_bv_n = np.maximum(dec_new.solve_resolvent(s_exp_n, lam=lam_star, w_override=w_bv), 1e-3)
-                emb_bv_lin_n = U_bv_raw_n[:, :self.r_use] / s_bv_n[:, None]
-            else:
-                emb_bv_lin_n = emb_h1_n
-            if np.any(empty_n):
-                emb_h1_n[empty_n] = 0.0
-                emb_bv_lin_n[empty_n] = 0.0
-            emb_bv_n = _hemisphere_lift(emb_bv_lin_n, self._u_rate_rms)
-            if np.any(empty_n):
-                emb_bv_n[empty_n] = 0.0
+        if use_count_model:
+            R_p = dec_new.solve_resolvent(np.hstack([s_exp_n[:, None] * Z_sf, s_exp_n[:, None]]), lam=lam_star)
+            u_h1_rate_n = R_p[:, :-1] / np.maximum(R_p[:, -1:], 1e-3)
         else:
-            emb_bv_n, emb_h1_n = U_at, U_h1
+            u_h1_rate_n = dec_new.solve_resolvent(Z_sf, lam=lam_star)
+
+        lam_tensor = max(2.5 * dec_new.h0, 1.5 * lam_star)
+        aniso_fac_n, _, _ = _structure_tensor_and_m2(dec_new, u_h1_rate_n, lam_tensor, cell_order_n, compute_m2=False)
+        v_charb_n = self._compute_charbonnier_edges(dec_new, u_h1_rate_n)
+        w_aniso_n = dec_new.star1 * np.maximum(aniso_fac_n * (v_charb_n ** 2), 1e-2) if dec_new.E > 0 else np.ones(0, dtype=np.float64)
+        lam_aniso = 2.5 * lam_star
+
+        if dec_new.E > 0:
+            if use_count_model:
+                R_an = dec_new.solve_resolvent(
+                    np.hstack([s_exp_n[:, None] * Z_sf, s_exp_n[:, None]]),
+                    lam=lam_aniso,
+                    w_override=w_aniso_n,
+                )
+                u_bv_rate_n = R_an[:, :-1] / np.maximum(R_an[:, -1:], 1e-3)
+            else:
+                u_bv_rate_n = dec_new.solve_resolvent(Z_sf, lam=lam_aniso, w_override=w_aniso_n)
+        else:
+            u_bv_rate_n = u_h1_rate_n.copy()
+
+        emb_h1_n = u_h1_rate_n.copy()
+        emb_bv_n = _hemisphere_lift(u_bv_rate_n, self._u_rate_rms)
+        if np.any(empty_n):
+            emb_h1_n[empty_n] = 0.0
+            emb_bv_n[empty_n] = 0.0
+
+        P_n = (u_bv_rate_n - self._p_mean[None, :]) / self._p_rms
+        af2_n, _, _ = _structure_tensor_and_m2(dec_new, P_n, lam_tensor, cell_order_n, compute_m2=False)
+        F_clust, edge_src = _build_f_clust(u_bv_rate_n)
+        v_edge = (
+            np.sqrt(np.maximum(af2_n * (self._compute_charbonnier_edges(dec_new, edge_src) ** 2), 1e-2))
+            if dec_new.E > 0
+            else np.ones(0, dtype=np.float64)
+        )
+        W_potts_new = _build_potts_adjacency(dec_new, v_edge=v_edge)
+        domains_raw = self.gmm.predict_spatial(F_clust, W_potts_new).astype(np.int64)
+        if not self._fit_exact_k:
+            use_binary_n = self._binary_model_pg is not None
+            domains, n_dom_out = self._apply_disconnected_component_gate(
+                dec_new, X_new, domains_raw, use_count_model=use_count_model, use_binary_model=use_binary_n,
+            )
+        else:
+            domains = domains_raw
+            n_dom_out = self.n_domains
 
         g0Z = dec_new.G0 @ Z_lin
         lag1_Z = float(np.sum(Z_lin * g0Z) / max(np.sum(Z_lin ** 2), 1e-12))
@@ -1993,7 +3311,7 @@ class DomainModel:
             embedding_h1=emb_h1_n,
             edge_integrity=v_edge,
             niche_score=niche_score,
-            n_domains=self.n_domains,
+            n_domains=n_dom_out,
             n_spatial_genes=int(np.sum(self.keep_sp)),
             lag1_coherence=lag1_Z,
             lam_ratio=self.lam_ratio,

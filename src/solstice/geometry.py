@@ -2,7 +2,7 @@
 Native 2D & 3D Discrete Exterior Calculus (DEC) spatial operator with transparent
 CPU / PyTorch CUDA multilevel AMG-PCG acceleration scaling from 10^3 to 10^7 cells.
 
-v0.6.0 Universal Production Architecture:
+Universal Production Architecture:
   - 2D (N <= 2,000,000): Exact 2D Gabriel-pruned Delaunay complex with barycentric
     cell areas star0 and non-negative clamped cotangent weights star1 >= 0,
     enforcing Neumann no-flux boundaries across tissue tears and empty lumina.
@@ -531,13 +531,21 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
     k_char = 5 if ndim == 2 else 7
     sample_n = min(N, 100_000)
     tree = cKDTree(raw_c)
-    q_pts = raw_c[np.random.default_rng(seed).choice(N, sample_n, replace=False)] if N > sample_n else raw_c
+    if N > sample_n:
+        ord_r = canonical_cell_order(raw_c)
+        q_pts = raw_c[ord_r[np.linspace(0, N - 1, sample_n, dtype=np.int64)]]
+    else:
+        q_pts = raw_c
     dk, _ = tree.query(q_pts, k=min(k_char, N), workers=-1)
     if np.any(dk[:, -1] <= 0.0):
         u_c = np.unique(raw_c, axis=0)
         if len(u_c) >= 2:
             u_tree = cKDTree(u_c)
-            u_q = u_c[np.random.default_rng(seed).choice(len(u_c), min(len(u_c), sample_n), replace=False)] if len(u_c) > sample_n else u_c
+            if len(u_c) > sample_n:
+                ord_u = canonical_cell_order(u_c)
+                u_q = u_c[ord_u[np.linspace(0, len(u_c) - 1, sample_n, dtype=np.int64)]]
+            else:
+                u_q = u_c
             dku, _ = u_tree.query(u_q, k=min(k_char, len(u_c)), workers=-1)
             r_char = float(np.percentile(dku[:, -1], 95))
         else:
@@ -689,7 +697,8 @@ class SpatialComplex:
         self._amg_gpu_cache: dict[float, tuple] = {}
         self._gpu_cache: dict[float, tuple] = {}
         self._conley_cache: dict[tuple, np.ndarray] = {}
-        self.use_direct_cpu = (self.device == "cpu" and self.N <= (10_000 if self.ndim == 2 else 3_000))
+        self._direct_small = (self.N <= (10_000 if self.ndim == 2 else 3_000))
+        self.use_direct_cpu = (self.device == "cpu" and self._direct_small)
 
     def build_stiffness(self, w_e: np.ndarray) -> sp.csr_matrix:
         if len(w_e) == 0:
@@ -769,15 +778,16 @@ class SpatialComplex:
             rz = torch.sum(R * Z, dim=0)
             bn = torch.sqrt(torch.sum(B * B, dim=0)).clamp_min(1e-12)
             rel = 1.0
-            for _ in range(maxiter):
+            for it_j in range(maxiter):
                 AP = torch.sparse.mm(A_t, P)
                 pAp = torch.sum(P * AP, dim=0)
                 a = torch.where(pAp > 1e-18, rz / pAp.clamp_min(1e-18), torch.zeros_like(rz))
                 X = X + P * a[None, :]
                 R = R - AP * a[None, :]
-                rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0)) / bn).item())
-                if rel < tol:
-                    break
+                if (it_j & 3) == 3 or it_j == maxiter - 1:
+                    rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0)) / bn).item())
+                    if rel < tol:
+                        break
                 Z = inv_d * R
                 rz2 = torch.sum(R * Z, dim=0)
                 b = torch.where(rz > 1e-18, rz2 / rz.clamp_min(1e-18), torch.zeros_like(rz))
@@ -905,15 +915,16 @@ class SpatialComplex:
             P_dir = Z.clone()
             rz = torch.sum(R * Z, dim=0)
             rel = 1.0
-            for _ in range(maxiter):
+            for it_a in range(maxiter):
                 AP = torch.sparse.mm(A0_t, P_dir)
                 pAp = torch.sum(P_dir * AP, dim=0)
                 a = torch.where(pAp > 1e-18, rz / pAp.clamp_min(1e-18), torch.zeros_like(rz))
                 X_nz = X_nz + P_dir * a[None, :]
                 R = R - AP * a[None, :]
-                rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0))).item())
-                if rel < tol:
-                    break
+                if (it_a & 3) == 3 or it_a == maxiter - 1:
+                    rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0))).item())
+                    if rel < tol:
+                        break
                 Z = vcycle(0, R) if n_lvl > 0 else (inv_ds_t[0] * R)
                 rz2 = torch.sum(R * Z, dim=0)
                 b = torch.where(rz > 1e-18, rz2 / rz.clamp_min(1e-18), torch.zeros_like(rz))
@@ -931,6 +942,85 @@ class SpatialComplex:
             )
         return out
 
+    def solve_resolvent_cuda(self, F_t, lam: float, tol: float = 1e-4):
+        """Solve (M + lam^2 K) U = M F directly on a CUDA float32 tensor (zero PCIe transfers)."""
+        key = float(lam)
+        if key <= (1.5 * self.h0 if self.N >= 10_000 else 4.0 * self.h0):
+            A_t, inv_d, M_t = self._get_gpu_A_simple(key)
+            B = M_t * F_t
+            X = torch.zeros_like(B)
+            R = B.clone()
+            Z = inv_d * R
+            P = Z.clone()
+            rz = torch.sum(R * Z, dim=0)
+            bn = torch.sqrt(torch.sum(B * B, dim=0)).clamp_min(1e-12)
+            rel = 1.0
+            for it_j in range(120):
+                AP = torch.sparse.mm(A_t, P)
+                pAp = torch.sum(P * AP, dim=0)
+                a = torch.where(pAp > 1e-18, rz / pAp.clamp_min(1e-18), torch.zeros_like(rz))
+                X = X + P * a[None, :]
+                R = R - AP * a[None, :]
+                if (it_j & 3) == 3 or it_j == 119:
+                    rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0)) / bn).item())
+                    if rel < tol:
+                        return X
+                Z = inv_d * R
+                rz2 = torch.sum(R * Z, dim=0)
+                b = torch.where(rz > 1e-18, rz2 / rz.clamp_min(1e-18), torch.zeros_like(rz))
+                P = Z + P * b[None, :]
+                rz = rz2
+
+        As_t, inv_ds_t, Ps_t, PTs_t, L_c, M_t = self._get_gpu_amg(key)
+        A0_t = As_t[0]
+        n_lvl = len(Ps_t)
+        omega = 2.0 / 3.0
+
+        def vcycle(lvl: int, rhs):
+            if lvl == n_lvl:
+                return torch.cholesky_solve(rhs.to(torch.float64), L_c).to(torch.float32)
+            A = As_t[lvl]
+            inv_d = inv_ds_t[lvl]
+            x = omega * (inv_d * rhs)
+            r = rhs - torch.sparse.mm(A, x)
+            rc = torch.sparse.mm(PTs_t[lvl], r)
+            ec = vcycle(lvl + 1, rc)
+            x = x + torch.sparse.mm(Ps_t[lvl], ec)
+            r = rhs - torch.sparse.mm(A, x)
+            x = x + omega * (inv_d * r)
+            return x
+
+        B = M_t * F_t
+        bn_raw = torch.sqrt(torch.sum(B * B, dim=0))
+        bn_max = float(torch.max(bn_raw).item()) if bn_raw.numel() else 0.0
+        nz_mask = bn_raw > (1e-12 * max(bn_max, 1.0))
+        if not bool(torch.any(nz_mask).item()):
+            return torch.zeros_like(B)
+        bn_nz = bn_raw[nz_mask]
+        R = B[:, nz_mask] / bn_nz[None, :]
+        X_nz = torch.zeros_like(R)
+        Z = vcycle(0, R) if n_lvl > 0 else (inv_ds_t[0] * R)
+        P_dir = Z.clone()
+        rz = torch.sum(R * Z, dim=0)
+        for it_a in range(300):
+            AP = torch.sparse.mm(A0_t, P_dir)
+            pAp = torch.sum(P_dir * AP, dim=0)
+            a = torch.where(pAp > 1e-18, rz / pAp.clamp_min(1e-18), torch.zeros_like(rz))
+            X_nz = X_nz + P_dir * a[None, :]
+            R = R - AP * a[None, :]
+            if (it_a & 3) == 3 or it_a == 299:
+                rel = float(torch.max(torch.sqrt(torch.sum(R * R, dim=0))).item())
+                if rel < tol:
+                    break
+            Z = vcycle(0, R) if n_lvl > 0 else (inv_ds_t[0] * R)
+            rz2 = torch.sum(R * Z, dim=0)
+            b = torch.where(rz > 1e-18, rz2 / rz.clamp_min(1e-18), torch.zeros_like(rz))
+            P_dir = Z + P_dir * b[None, :]
+            rz = rz2
+        X_full = torch.zeros_like(B)
+        X_full[:, nz_mask] = X_nz * bn_nz[None, :]
+        return X_full
+
     def solve_resolvent(
         self,
         F: np.ndarray,
@@ -944,8 +1034,9 @@ class SpatialComplex:
         F2 = F[:, None].astype(np.float64) if is_1d else np.asarray(F, dtype=np.float64)
         key = float(lam)
 
-        if self.device == "cuda" and _HAS_TORCH and torch.cuda.is_available():
-            if key <= 4.0 * self.h0:
+        use_direct = self._direct_small
+        if (not use_direct) and self.device == "cuda" and _HAS_TORCH and torch.cuda.is_available():
+            if key <= (1.5 * self.h0 if self.N >= 10_000 else 4.0 * self.h0):
                 A_t, inv_d, M_t = self._get_gpu_A_simple(key, w_override=w_override, kappa_R=kappa_R)
                 U, converged = self._batch_jacobi_pcg_cuda(A_t, inv_d, M_t, F2, tol=tol)
                 if not converged:
@@ -956,12 +1047,12 @@ class SpatialComplex:
                 U = self._batch_amg_pcg_cuda(As_t, inv_ds_t, Ps_t, PTs_t, L_c, M_t, F2, tol=tol)
         else:
             rhs = self.M_diag[:, None] * F2
-            if w_override is None and kappa_R is None and self.use_direct_cpu:
+            if w_override is None and kappa_R is None and use_direct:
                 if key not in self._lu_cache:
                     A = (sp.diags(self.M_diag) + (key ** 2) * self.K).tocsc()
                     self._lu_cache[key] = spla.splu(A)
                 U = self._lu_cache[key].solve(rhs)
-            elif self.use_direct_cpu:
+            elif use_direct:
                 K_mat = self.K if w_override is None else self.build_stiffness(w_override)
                 diag_M = self.M_diag if kappa_R is None else self.M_diag * (1.0 + kappa_R)
                 A = (sp.diags(diag_M) + (key ** 2) * K_mat).tocsc()
@@ -1197,3 +1288,108 @@ class NyquistGrid:
             F_hat = rfftn(stack.reshape((m_t,) + self.shape), axes=axes_fft)
             acc += np.sum(np.abs(F_hat) ** 2, axis=0)
         return acc / float(n_t)
+
+    def _get_spread_csr(self):
+        """Cached sparse spreading operator S_grid mapping N cells -> grid voxels (or Welch tiles)."""
+        if hasattr(self, "_spread_csr_cache"):
+            return self._spread_csr_cache
+        g_size = int(np.prod(self.shape))
+        N = self.coords.shape[0]
+        if not self.use_welch:
+            rows = np.concatenate(self._corner_idx)
+            cols = np.tile(np.arange(N, dtype=np.int64), len(self._corner_idx))
+            vals = np.concatenate(self._corner_w)
+            S = sp.csr_matrix((vals, (rows, cols)), shape=(g_size, N), dtype=np.float64)
+            self._spread_csr_cache = (S, 1)
+        else:
+            tile_mats = []
+            for c_ids, c_idx, c_w in self._welch_tiles:
+                if len(c_ids) == 0:
+                    tile_mats.append(sp.csr_matrix((g_size, N), dtype=np.float64))
+                    continue
+                rows = np.concatenate(c_idx)
+                cols = np.tile(c_ids, len(c_idx))
+                vals = np.concatenate(c_w)
+                tile_mats.append(sp.csr_matrix((vals, (rows, cols)), shape=(g_size, N), dtype=np.float64))
+            self._spread_csr_cache = (tile_mats, len(tile_mats))
+        return self._spread_csr_cache
+
+    def power_spectrum_batch(self, F_mat: np.ndarray, device: str = "cpu") -> np.ndarray:
+        """Exact batched 2D/3D power spectrum across C columns: returns (C, *k2.shape) float64."""
+        F2 = np.asarray(F_mat, dtype=np.float64)
+        if F2.ndim == 1:
+            return self.power_spectrum_1d(F2)[None, ...]
+        N, C = F2.shape
+        if C == 0:
+            return np.zeros((0,) + self.k2.shape, dtype=np.float64)
+        g_size = int(np.prod(self.shape))
+        use_gpu = (device == "cuda" and _HAS_TORCH and torch.cuda.is_available())
+        axes_fft = tuple(range(1, self.ndim + 1))
+
+        if not self.use_welch:
+            S, _ = self._get_spread_csr()
+            # Chunk columns to cap FFT working memory (~128 MB)
+            c_blk = max(1, min(C, int(16_000_000 // max(g_size, 1))))
+            out = np.empty((C,) + self.k2.shape, dtype=np.float64)
+            if use_gpu:
+                S_t = torch.sparse_csr_tensor(
+                    torch.from_numpy(S.indptr.astype(np.int64)),
+                    torch.from_numpy(S.indices.astype(np.int64)),
+                    torch.from_numpy(S.data.astype(np.float32)),
+                    size=S.shape,
+                    device="cuda",
+                )
+                for c0 in range(0, C, c_blk):
+                    c1 = min(C, c0 + c_blk)
+                    Fc_t = torch.from_numpy(np.ascontiguousarray(F2[:, c0:c1], dtype=np.float32)).cuda()
+                    G_t = torch.sparse.mm(S_t, Fc_t).T.reshape((c1 - c0,) + self.shape)
+                    Fh = torch.fft.rfftn(G_t, dim=axes_fft)
+                    out[c0:c1] = (Fh.real * Fh.real + Fh.imag * Fh.imag).cpu().numpy().astype(np.float64)
+                del S_t
+            else:
+                for c0 in range(0, C, c_blk):
+                    c1 = min(C, c0 + c_blk)
+                    G_b = np.asarray((S @ F2[:, c0:c1]).T, dtype=np.float64).reshape((c1 - c0,) + self.shape)
+                    Fh = rfftn(G_b, axes=axes_fft)
+                    out[c0:c1] = (Fh.real * Fh.real + Fh.imag * Fh.imag)
+            return out
+
+        tile_mats, n_t = self._get_spread_csr()
+        if n_t == 0:
+            return np.zeros((C,) + self.k2.shape, dtype=np.float64)
+        c_blk = max(1, min(C, int(16_000_000 // max(g_size, 1))))
+        out = np.zeros((C,) + self.k2.shape, dtype=np.float64)
+        if use_gpu:
+            if not hasattr(self, "_spread_gpu_tiles"):
+                self._spread_gpu_tiles = [
+                    torch.sparse_csr_tensor(
+                        torch.from_numpy(S_tile.indptr.astype(np.int64)),
+                        torch.from_numpy(S_tile.indices.astype(np.int64)),
+                        torch.from_numpy(S_tile.data.astype(np.float32)),
+                        size=S_tile.shape,
+                        device="cuda",
+                    )
+                    for S_tile in tile_mats
+                    if S_tile.nnz > 0
+                ]
+            for c0 in range(0, C, c_blk):
+                c1 = min(C, c0 + c_blk)
+                Fc_t = torch.from_numpy(np.ascontiguousarray(F2[:, c0:c1], dtype=np.float32)).cuda()
+                acc_t = torch.zeros((c1 - c0,) + self.k2.shape, dtype=torch.float32, device="cuda")
+                for S_t in self._spread_gpu_tiles:
+                    G_t = torch.sparse.mm(S_t, Fc_t).T.reshape((c1 - c0,) + self.shape)
+                    Fh = torch.fft.rfftn(G_t, dim=axes_fft)
+                    acc_t.add_(Fh.real * Fh.real + Fh.imag * Fh.imag)
+                out[c0:c1] = acc_t.cpu().numpy().astype(np.float64)
+                del Fc_t, acc_t
+        else:
+            for S_tile in tile_mats:
+                if S_tile.nnz == 0:
+                    continue
+                for c0 in range(0, C, c_blk):
+                    c1 = min(C, c0 + c_blk)
+                    G_b = np.asarray((S_tile @ F2[:, c0:c1]).T, dtype=np.float64).reshape((c1 - c0,) + self.shape)
+                    Fh = rfftn(G_b, axes=axes_fft)
+                    out[c0:c1] += (Fh.real * Fh.real + Fh.imag * Fh.imag)
+        out /= float(n_t)
+        return out

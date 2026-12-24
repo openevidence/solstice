@@ -2254,3 +2254,107 @@ def test_v0100_single_csr_count_and_noncount_float64_parity_and_tiny_sparse_cros
     c_sm = c[:80]
     X_tiny = sp.lil_matrix((80, 10), dtype=np.float32); X_tiny[0, 0] = 3.0; X_tiny[1, 1] = 3.0
     assert SOLSTICE(device="cpu", seed=0).fit(X_tiny.tocsr(), c_sm, n_domains=None).n_domains == 1
+
+
+def test_e2_loop2_binary_iv_cloglog_depth_block_null_and_signal():
+    """IV monotone-concave cloglog achieves K=1 & 0 SVG FPs under 5x NB-overdispersed binary depth block while preserving true spatial signal."""
+    from solstice import DomainModel, find_svgs
+    rng = np.random.default_rng(2026)
+    gx, gy = np.meshgrid(np.arange(30, dtype=float), np.arange(30, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    N, G = len(coords), 120
+    # NB-overdispersed counts with strong cell-level biological size L_orig AND 5x spatial capture step
+    L_orig = rng.lognormal(mean=0.0, sigma=0.6, size=N)
+    p_gene = rng.uniform(0.5, 4.0, size=G)
+    alpha_g = rng.uniform(1.0, 3.0, size=G)
+    capture = np.where(coords[:, 0] < 15.0, 0.20, 1.0)
+    mu = (L_orig * capture)[:, None] * p_gene[None, :]
+    # Gamma-Poisson NB draw -> binarize to {0, 1}
+    rate = rng.gamma(shape=1.0 / alpha_g[None, :], scale=mu * alpha_g[None, :])
+    X_bin = (rng.poisson(rate) > 0).astype(np.float32)
+    X_sp = sp.csr_matrix(X_bin)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    dom = DomainModel(seed=0).fit(dec, X_sp, n_domains=None)
+    svg = find_svgs(dec, X_sp, seed=0)
+    assert dom.n_domains == 1
+    assert int((svg.qvals < 0.05).sum()) == 0
+    # Add 4 true spatial binary genes (orthogonal y-gradient, strong contrast) and verify recovery
+    X_sig = X_bin.copy()
+    for g_idx in range(4):
+        prob_s = np.where(coords[:, 1] < 15.0, 0.05, 0.70) * np.where(coords[:, 0] < 15.0, 0.5, 1.0)
+        X_sig[:, g_idx] = (rng.random(N) < prob_s).astype(np.float32)
+    svg_s = find_svgs(dec, sp.csr_matrix(X_sig), seed=0)
+    assert int((svg_s.qvals[:4] < 0.05).sum()) == 4
+    assert int((svg_s.qvals[4:] < 0.05).sum()) <= 1
+
+
+def test_e2_loop2_binary_iv_cloglog_saturated_guard_and_transform():
+    """All-ones rows/columns and all-zero rows in binary matrices never produce NaN/-inf and keep exact transform parity."""
+    from solstice import DomainModel, find_svgs
+    rng = np.random.default_rng(368)
+    gx, gy = np.meshgrid(np.arange(20, dtype=float), np.arange(15, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    B = (rng.random((len(coords), 40)) < 0.35).astype(np.float32)
+    B[:15, :] = 1.0
+    B[:, :4] = 1.0
+    B[15:20, :] = 0.0
+    B_sp = sp.csr_matrix(B)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    dom = DomainModel(seed=0).fit(dec, B_sp, n_domains=None)
+    svg = find_svgs(dec, B_sp, seed=0)
+    assert dom.n_domains == 1
+    assert int((svg.qvals < 0.05).sum()) == 0
+    assert bool(np.all(np.isfinite(svg.pvals)))
+    assert bool(np.all(np.isfinite(dom.embedding_bv)))
+    # Non-null transform parity on saturated binary matrix
+    B_sig = B.copy()
+    B_sig[coords[:, 0] < 10.0, 4:20] = (rng.random(((coords[:, 0] < 10.0).sum(), 16)) < 0.80).astype(np.float32)
+    B_sig[coords[:, 0] >= 10.0, 4:20] = (rng.random(((coords[:, 0] >= 10.0).sum(), 16)) < 0.10).astype(np.float32)
+    dm = DomainModel(seed=0)
+    fit_b = dm.fit(dec, sp.csr_matrix(B_sig), n_domains=2)
+    tr = dm.transform(dec, sp.csr_matrix(B_sig))
+    assert bool(np.all(np.isfinite(tr.embedding_bv)))
+    assert float(np.max(np.abs(fit_b.embedding_bv - tr.embedding_bv))) < 1e-8
+    assert np.array_equal(fit_b.domains, tr.domains)
+
+
+def test_e2_loop2_ltz_3moment_skewed_spatperm_zero_fp():
+    """3-moment Liu-Tang-Zhang quadratic form calibration achieves zero false positives on heavy-tailed spatially permuted counts."""
+    from solstice import find_svgs
+    rng = np.random.default_rng(77)
+    gx, gy = np.meshgrid(np.arange(24, dtype=float), np.arange(24, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    N, G = len(coords), 150
+    # Heavy-tailed skewed NB(alpha=4.0) counts -> spatially permuted across 3 seeds
+    mu = rng.uniform(0.05, 1.5, size=(1, G)) * rng.lognormal(0.0, 0.5, size=(N, 1))
+    rate = rng.gamma(shape=0.25, scale=4.0 * mu)
+    X_base = sp.csr_matrix(rng.poisson(rate).astype(np.float32))
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    total_fp = 0
+    for sd in range(3):
+        rp = np.random.default_rng(100 + sd).permutation(N)
+        sv = find_svgs(dec, X_base[rp], seed=0)
+        total_fp += int((sv.qvals < 0.05).sum())
+    assert total_fp == 0
+
+
+def test_e2_loop2_cuda_cpu_svg_fastpath_parity():
+    """When CUDA is available, GPU fast-paths (EB-IVW, resolvent loop, batched Welch FFT) match CPU find_svgs."""
+    torch = pytest.importorskip("torch")
+    from solstice import find_svgs
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    rng = np.random.default_rng(99)
+    gx, gy = np.meshgrid(np.arange(25, dtype=float), np.arange(25, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    N, G = len(coords), 60
+    mu = np.full((N, G), 0.6, dtype=np.float64)
+    mu[coords[:, 0] < 12.0, :15] = 2.5
+    X = sp.csr_matrix(rng.poisson(mu).astype(np.float32))
+    sv_cpu = find_svgs(SpatialComplex(coords, device="cpu", seed=0), X, seed=0)
+    sv_gpu = find_svgs(SpatialComplex(coords, device="cuda", seed=0), X, seed=0)
+    assert np.array_equal(sv_cpu.qvals < 0.05, sv_gpu.qvals < 0.05)
+    lp_c = -np.log10(np.clip(sv_cpu.pvals, 1e-300, 1.0))
+    lp_g = -np.log10(np.clip(sv_gpu.pvals, 1e-300, 1.0))
+    assert float(np.corrcoef(lp_c, lp_g)[0, 1]) > 0.9999
+

@@ -1,5 +1,5 @@
 """
-Mathematical canonicalization primitives for SOLSTICE v0.7.0 (native 2D & 3D, zero tuning knobs).
+Mathematical canonicalization primitives for SOLSTICE (native 2D & 3D, zero tuning knobs).
 """
 from __future__ import annotations
 import numpy as np
@@ -386,6 +386,7 @@ def eb_library_size(lib: np.ndarray) -> tuple[np.ndarray, float, float]:
     return w_L * L + (1.0 - w_L) * L_bar, float(w_L), L_bar
 
 
+from scipy.special import gammaincc, ndtr
 from scipy.stats import chi2, norm, qmc
 
 try:
@@ -405,10 +406,10 @@ def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 100_000, s
     c = np.asarray(coords, dtype=np.float64)
     N = c.shape[0]
     tree = cKDTree(c)
+    del seed
     if N > sample_for_h0:
-        rng = np.random.default_rng(seed)
         ord_c = canonical_cell_order(c)
-        sub = c[ord_c[rng.choice(N, sample_for_h0, replace=False)]]
+        sub = c[ord_c[np.linspace(0, N - 1, sample_for_h0, dtype=np.int64)]]
         d1, _ = tree.query(sub, k=2, workers=-1)
     else:
         d1, _ = tree.query(c, k=2, workers=-1)
@@ -418,9 +419,8 @@ def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 100_000, s
         if len(u_c) >= 2:
             u_tree = cKDTree(u_c)
             if len(u_c) > sample_for_h0:
-                rng_u = np.random.default_rng(seed)
                 ord_u = canonical_cell_order(u_c)
-                sub_u = u_c[ord_u[rng_u.choice(len(u_c), sample_for_h0, replace=False)]]
+                sub_u = u_c[ord_u[np.linspace(0, len(u_c) - 1, sample_for_h0, dtype=np.int64)]]
                 du, _ = u_tree.query(sub_u, k=2, workers=-1)
             else:
                 du, _ = u_tree.query(u_c, k=2, workers=-1)
@@ -679,3 +679,179 @@ def gkf_exact_metric_pvalue(
         )
     p = 2.0 * p1 if two_sided else p1
     return float(np.clip(p, 1e-300, 1.0 - 1e-4))
+
+
+def fit_binary_iv_cloglog_chunk(
+    B_blk: np.ndarray,
+    lam: np.ndarray,
+    p_blk: np.ndarray,
+    z_sm: np.ndarray | None,
+    tau_mult: float = 1.0,
+    n_iter: int = 15,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Exact Instrumental-Variable (2SLS) Monotone-Concave Cloglog depth-response curve:
+      q_ij = 1 - exp(-exp(a_j + b_j * log(lam_i))),  with b_j in [0, 1].
+    Uses razor-sharp cell-level lam_i as predictor and spatially smoothed z_sm as instrument
+    (orthogonal to cell-level biological library size L_orig under depth nulls).
+    Includes exact saturation guard for all-zero / all-one rows and columns (zero -inf / NaN).
+    """
+    N, gb = B_blk.shape
+    Q_out = np.zeros((N, gb), dtype=np.float64)
+    a_out = np.full(gb, -30.0, dtype=np.float64)
+    b_out = np.ones(gb, dtype=np.float64)
+
+    sat_r = ~np.isfinite(lam)
+    sat_c = ~np.isfinite(p_blk)
+    if np.any(sat_r):
+        Q_out[sat_r, :] = 1.0
+    if np.any(sat_c):
+        Q_out[:, sat_c] = 1.0
+        a_out[sat_c] = 6.0
+
+    fin_r = np.isfinite(lam) & (lam > 0.0)
+    fin_c = np.isfinite(p_blk) & (p_blk > 0.0)
+    ir = np.flatnonzero(fin_r)
+    ic = np.flatnonzero(fin_c)
+    if len(ir) < 4 or len(ic) == 0:
+        return Q_out, a_out, b_out
+
+    lam_r = lam[ir]
+    Br = (B_blk[np.ix_(ir, ic)] > 0.5).astype(np.float64)
+    nr, nc = len(ir), len(ic)
+    p_obs = np.mean(Br, axis=0)
+    Q_act = np.where(p_obs[None, :] >= 1.0 - 1e-12, 1.0, 0.0) * np.ones((nr, nc), dtype=np.float64)
+    ok_c = (p_obs > 1e-12) & (p_obs < 1.0 - 1e-12)
+    if not np.any(ok_c):
+        Q_out[np.ix_(ir, ic)] = Q_act
+        a_out[ic[p_obs >= 1.0 - 1e-12]] = 6.0
+        return Q_out, a_out, b_out
+
+    idx_ok = np.flatnonzero(ok_c)
+    Bo = Br[:, idx_ok]
+    n_ok = len(idx_ok)
+
+    lx = np.log(np.maximum(lam_r, 1e-12))
+    lx_mean = float(np.mean(lx))
+    lx_c = lx - lx_mean
+    a = np.log(np.maximum(p_blk[ic[idx_ok]], 1e-12)) + lx_mean
+    b = np.ones(n_ok, dtype=np.float64)
+
+    if z_sm is not None:
+        z_r = np.maximum(z_sm[ir], 1e-12)
+        lz = np.log(z_r)
+        lz_c = lz - float(np.mean(lz))
+        cov_xz = float(np.mean(lx_c * lz_c))
+        var_z = float(np.mean(lz_c * lz_c))
+        if cov_xz > 1e-4 and var_z > 1e-4:
+            tau_b = float(tau_mult) * max(float(np.var(lx_c)), 1e-4)
+            for _ in range(n_iter):
+                lin = np.clip(a[None, :] + lx_c[:, None] * b[None, :], -30.0, 6.0)
+                e_lin = np.exp(lin)
+                q = np.clip(-np.expm1(-e_lin), 1e-12, 1.0 - 1e-12)
+                res = Bo - q
+                dq = e_lin * (1.0 - q)
+                f1 = np.sum(res, axis=0)
+                f2 = np.sum(res * lz_c[:, None], axis=0) - tau_b * (b - 1.0)
+                J11 = np.sum(dq, axis=0) + 1e-8
+                J12 = np.sum(dq * lx_c[:, None], axis=0)
+                J21 = np.sum(dq * lz_c[:, None], axis=0)
+                J22 = np.sum(dq * (lx_c * lz_c)[:, None], axis=0) + tau_b
+                det = J11 * J22 - J12 * J21
+                safe_det = np.where(np.abs(det) > 1e-12, det, np.where(det >= 0.0, 1e-12, -1e-12))
+                da = np.clip((J22 * f1 - J12 * f2) / safe_det, -1.5, 1.5)
+                db = np.clip((-J21 * f1 + J11 * f2) / safe_det, -0.5, 0.5)
+                a = np.clip(a + da, -30.0, 6.0)
+                b = np.clip(b + db, 0.0, 1.0)
+                if max(float(np.max(np.abs(da))), float(np.max(np.abs(db)))) < 1e-7:
+                    break
+            # Exact full-N mean matching on a_j with b_j frozen
+            for _ in range(5):
+                lin = np.clip(a[None, :] + lx_c[:, None] * b[None, :], -30.0, 6.0)
+                e_lin = np.exp(lin)
+                q = np.clip(-np.expm1(-e_lin), 1e-12, 1.0 - 1e-12)
+                f1 = np.sum(Bo - q, axis=0)
+                J11 = np.sum(e_lin * (1.0 - q), axis=0) + 1e-8
+                a = np.clip(a + np.clip(f1 / J11, -1.5, 1.5), -30.0, 6.0)
+
+    lin = np.clip(a[None, :] + lx_c[:, None] * b[None, :], -30.0, 6.0)
+    Q_act[:, idx_ok] = np.clip(-np.expm1(-np.exp(lin)), 0.0, 1.0)
+    Q_out[np.ix_(ir, ic)] = Q_act
+    a_out[ic[idx_ok]] = a - b * lx_mean
+    b_out[ic[idx_ok]] = b
+    a_out[ic[p_obs >= 1.0 - 1e-12]] = 6.0
+    return Q_out, a_out, b_out
+
+
+def liu_tang_zhang_chi2_pvalues(
+    Q_arr: np.ndarray,
+    mu_arr: np.ndarray,
+    var_arr: np.ndarray,
+    c3_arr: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Vectorized Liu-Tang-Zhang (2009) 3-moment shifted chi^2 tail probabilities for quadratic forms Q = r^T A r.
+    Matches exact mean (mu), variance (var), and 3rd cumulant (c3), reducing to exact Satterthwaite when eigenvalues are equal.
+    """
+    Q = np.asarray(Q_arr, dtype=np.float64)
+    mu = np.broadcast_to(np.asarray(mu_arr, dtype=np.float64), Q.shape)
+    var = np.broadcast_to(np.asarray(var_arr, dtype=np.float64), Q.shape)
+    c3 = np.broadcast_to(np.asarray(c3_arr, dtype=np.float64), Q.shape)
+    ok = (mu > 1e-15) & (var > 1e-15)
+    if valid_mask is not None:
+        ok = ok & np.asarray(valid_mask, dtype=bool)
+    out = np.ones(Q.shape, dtype=np.float64)
+    if not np.any(ok):
+        return out
+    Qo = np.maximum(Q[ok], 0.0)
+    muo = mu[ok]
+    vo = var[ok]
+    sigo = np.sqrt(vo)
+    # 3-moment skewness s1 = c3 / var^(3/2); lower-bound by 2-moment Satterthwaite skewness 2*sigo/muo
+    s_min = 2.0 * sigo / np.maximum(muo, 1e-15)
+    s1 = np.maximum(c3[ok] / np.maximum(vo * sigo, 1e-30), s_min)
+    l_df = np.maximum(8.0 / np.maximum(s1 * s1, 1e-15), 1e-3)
+    q_star = np.maximum(((Qo - muo) / sigo) * np.sqrt(2.0 * l_df) + l_df, 0.0)
+    out[ok] = np.clip(gammaincc(0.5 * l_df, 0.5 * q_star), 1e-300, 1.0)
+    return out
+
+
+def gkf_exact_metric_pvalues_vec(
+    z_max_arr: np.ndarray,
+    L_top: float,
+    measure: float,
+    boundary_measure: float,
+    ndim: int = 2,
+    two_sided: bool = True,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Vectorized Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probabilities in 2D or 3D."""
+    u = np.abs(np.asarray(z_max_arr, dtype=np.float64))
+    e_u = np.exp(-0.5 * u * u)
+    sf_u = ndtr(-u)
+    if ndim == 3:
+        L3 = max(float(L_top), 1.0)
+        scale = (L3 / max(measure, 1e-12)) ** (1.0 / 3.0)
+        L2 = 0.5 * boundary_measure * (scale ** 2)
+        L1 = 2.0 * (L3 ** (1.0 / 3.0))
+        p1 = (
+            sf_u
+            + (L1 / (2.0 * np.pi)) * e_u
+            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * e_u
+            + (L3 / ((2.0 * np.pi) ** 2.0)) * np.maximum(u * u - 1.0, 0.0) * e_u
+        )
+    else:
+        L2 = max(float(L_top), 1.0)
+        L1 = 0.5 * boundary_measure * np.sqrt(L2 / max(measure, 1e-12))
+        p1 = (
+            sf_u
+            + (L1 / (2.0 * np.pi)) * e_u
+            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * e_u
+        )
+    p = 2.0 * p1 if two_sided else p1
+    out = np.clip(p, 1e-300, 1.0 - 1e-4)
+    if valid_mask is not None:
+        out = np.where(np.asarray(valid_mask, dtype=bool), out, 1.0)
+    return out
+
