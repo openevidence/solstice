@@ -118,18 +118,6 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     edges = edges[keep]
     elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-8))
 
-    e_tri_u = np.concatenate([simplices[:, 0], simplices[:, 1], simplices[:, 2]])
-    e_tri_v = np.concatenate([simplices[:, 1], simplices[:, 2], simplices[:, 0]])
-    opp = np.concatenate([simplices[:, 2], simplices[:, 0], simplices[:, 1]])
-    du = coords2d[e_tri_u] - coords2d[opp]
-    dv = coords2d[e_tri_v] - coords2d[opp]
-    dot_uv = np.sum(du * dv, axis=1)
-    cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
-    cot = np.clip(dot_uv / np.maximum(cross_uv, 1e-12), 0.0, 20.0)
-    eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
-    W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
-    star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
-
     tri_area = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
     e_max_tri = np.maximum.reduce([
         np.linalg.norm(p1 - p0, axis=1), np.linalg.norm(p2 - p1, axis=1), np.linalg.norm(p0 - p2, axis=1)
@@ -144,6 +132,31 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
         np.add.at(star0, st[:, 2], ta)
     med_area = float(np.median(star0[star0 > 0])) if np.any(star0 > 0) else (h0 ** 2)
     star0 = np.clip(np.where(star0 > 0.05 * med_area, star0, med_area), 0.05 * med_area, 4.0 * med_area)
+
+    if len(edges) == 0:
+        star1 = np.zeros(0, dtype=np.float64)
+    else:
+        a_edge = 0.5 * (star0[edges[:, 0]] + star0[edges[:, 1]])
+        w_fv = np.clip(np.sqrt(a_edge) / elen, 0.05, 20.0)
+        if np.any(good_tri):
+            st = simplices[good_tri]
+            e_tri_u = np.concatenate([st[:, 0], st[:, 1], st[:, 2]])
+            e_tri_v = np.concatenate([st[:, 1], st[:, 2], st[:, 0]])
+            opp = np.concatenate([st[:, 2], st[:, 0], st[:, 1]])
+            du = coords2d[e_tri_u] - coords2d[opp]
+            dv = coords2d[e_tri_v] - coords2d[opp]
+            dot_uv = np.sum(du * dv, axis=1)
+            cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
+            cot_scale = max(1e-12 * (h0 ** 2), 1e-30)
+            cot = np.clip(dot_uv / np.maximum(cross_uv, cot_scale), -20.0, 20.0)
+            eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
+            W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
+            T_cnt = sp.csr_matrix((np.ones(len(eu), dtype=np.int32), (eu, ev)), shape=(N, N))
+            w_good = np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel()
+            n_good = np.asarray(T_cnt[edges[:, 0], edges[:, 1]]).ravel()
+            star1 = np.where(n_good == 0, w_fv, np.maximum(w_good, 0.05))
+        else:
+            star1 = w_fv
 
     area = float(np.sum(star0))
     if np.any(good_tri):
