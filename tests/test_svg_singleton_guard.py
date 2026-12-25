@@ -134,14 +134,14 @@ def test_sparse_explicit_zeros_duplicates_and_dense_parity():
     X_extra[0, 1] = 1.0  # col 21: singleton written as duplicate (0, 21) entries summing to 1.0
     X_dn = np.hstack([X_bg, X_extra])
 
-    from solstice.svg import _col_nnz_from_csc
+    from solstice.svg import _varies
 
     X_sp = _inject_csc_edge_cases(sp.csc_matrix(X_dn), 20, [1, 2], 21, [0], 0.5)
     assert int(X_sp.indptr[21] - X_sp.indptr[20]) == 3
     assert int(X_sp.indptr[22] - X_sp.indptr[21]) == 2
     assert not X_sp.has_canonical_format
-    nnz_direct = _col_nnz_from_csc(X_sp)
-    assert int(nnz_direct[20]) == 1 and int(nnz_direct[21]) == 1
+    testable = _varies(X_sp.toarray())
+    assert testable[:20].all() and not testable[20] and not testable[21]
     assert int(X_sp.indptr[22] - X_sp.indptr[21]) == 2
 
     X_log_dn = np.log1p(X_dn)

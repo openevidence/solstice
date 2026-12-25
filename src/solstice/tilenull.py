@@ -7,22 +7,19 @@ At one frequency k the tiles give complex numbers F_t = sum_i f_i a_ti(k). With 
 The usual exponential law of a periodogram assumes that the second line is zero and that all tiles are alike. Where cells are
 packed unevenly the packing itself has structure at 2k, so it is not zero, and the power is heavier-tailed than exponential.
 Here sum_t |F_t|^2 is treated as what it is, a weighted sum of chi-square variables whose weights are the eigenvalues of the
-2T x 2T real covariance, with a saddlepoint tail that has the exact exponent. No simulated marks and no fitted constant are
-involved; the result depends on positions and variances only. Marks that were centred before the transform have slightly less power
-at the lowest frequencies than assumed here, so the p-values err on the safe side there.
+2T x 2T real covariance, given by three values with the same first six moments (exact for one tile), with a saddlepoint tail. No simulated
+marks and no fitted constant are involved; the result depends on positions and variances only. A gene in few cells can by chance have most of
+them in a few tiles: every gene is judged given how large its marks are where. Marks that were centred before the transform have slightly
+less power at the lowest frequencies than assumed here, so the p-values err on the safe side there.
 """
 from __future__ import annotations
 
 import numpy as np
+import scipy.sparse as sp
 from scipy.fft import rfftn
 from scipy.special import log_ndtr
 
-try:
-    import torch
-except ImportError:  # pragma: no cover
-    torch = None
-
-_FULL_TILES = 32  # up to this many tiles every eigenvalue is computed; above it a 3-node Gauss rule carries the first six spectral moments
+from .solver import share_out, torch
 
 
 def log_tail_weighted_chi2(q: np.ndarray, lam: np.ndarray, nu: np.ndarray | None = None) -> np.ndarray:
@@ -56,25 +53,34 @@ def log_tail_weighted_chi2(q: np.ndarray, lam: np.ndarray, nu: np.ndarray | None
 
 
 def _gauss_rule(m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """3 nodes and weights that reproduce the spectral moments m (M, 6) = sum lam^0 .. sum lam^5 (Jacobi matrix of the measure)."""
+    """
+    3 nodes and weights that reproduce the spectral moments m (M, 6) = sum lam^0 .. sum lam^5 (Jacobi matrix of the measure). No eigenvalue occurs less
+    than once: where the third node would weigh less, it is rounding error, and two nodes reproduce the first four moments.
+    """
     sc = m[:, 1] / m[:, 0]
     mu = m / (m[:, :1] * sc[:, None] ** np.arange(6)[None, :])
     a0 = mu[:, 1]
     b1 = np.maximum(mu[:, 2] - a0**2, 0.0)
-    ok1 = b1 > 1e-4  # below this the nodes differ by less than single precision can tell
+    ok1 = b1 > 1e-4 * mu[:, 2]  # below this the nodes differ by less than single precision can tell
     e = np.where(ok1, b1, 1.0)
     a1 = (mu[:, 3] - 2 * a0 * mu[:, 2] + a0**3) / e
     c1, c0 = -(a0 + a1), a0 * a1 - b1  # second orthogonal polynomial x^2 + c1 x + c0
     p22 = mu[:, 4] + 2 * c1 * mu[:, 3] + (c1**2 + 2 * c0) * mu[:, 2] + 2 * c1 * c0 * mu[:, 1] + c0**2
-    b2 = np.maximum(p22 / e, 0.0)
-    ok2 = ok1 & (b2 > 1e-4)
-    a2 = (mu[:, 5] + 2 * c1 * mu[:, 4] + (c1**2 + 2 * c0) * mu[:, 3] + 2 * c1 * c0 * mu[:, 2] + c0**2 * mu[:, 1]) / np.where(ok2, p22, 1.0)
+    third = ok1 & (p22 > 1e-5 * mu[:, 4])
+    a2 = (mu[:, 5] + 2 * c1 * mu[:, 4] + (c1**2 + 2 * c0) * mu[:, 3] + 2 * c1 * c0 * mu[:, 2] + c0**2 * mu[:, 1]) / np.where(third, p22, 1.0)
     J = np.zeros((len(m), 3, 3))
-    J[:, 0, 0], J[:, 1, 1], J[:, 2, 2] = a0, np.where(ok1, a1, a0), np.where(ok2, a2, a0)
+    J[:, 0, 0], J[:, 1, 1] = a0, np.where(ok1, a1, a0)
     J[:, 0, 1] = J[:, 1, 0] = np.where(ok1, np.sqrt(b1), 0.0)
-    J[:, 1, 2] = J[:, 2, 1] = np.where(ok2, np.sqrt(b2), 0.0)
-    ev, V = np.linalg.eigh(J)
-    return np.maximum(ev, 0.0) * sc[:, None], V[:, 0, :] ** 2 * m[:, :1]
+
+    def nodes(third: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        J[:, 2, 2] = np.where(third, a2, a0)
+        J[:, 1, 2] = J[:, 2, 1] = np.where(third, np.sqrt(np.maximum(p22, 0.0) / e), 0.0)
+        ev, V = np.linalg.eigh(J)
+        return np.maximum(ev, 0.0) * sc[:, None], V[:, 0, :] ** 2 * m[:, :1]
+
+    x, w = nodes(third)
+    few = third & (w.min(axis=1) < 0.5)
+    return nodes(third & ~few) if few.any() else (x, w)
 
 
 def _paths(x: np.ndarray, y: np.ndarray, u: np.ndarray, T: int) -> tuple[np.ndarray, np.ndarray]:
@@ -113,9 +119,10 @@ def _block_moments(T: int, a: np.ndarray, b: np.ndarray, G: np.ndarray, C: np.nd
     else:
         by = np.argsort(dest, kind="stable")
         e, f, start = e[by], f[by], np.searchsorted(dest[by], np.arange(len(key2)))
-    M, out = G.shape[1], []
-    step = max(1, int(3.0e7 // max(len(r), len(e))))
-    for m0 in range(0, M, step):
+    M = G.shape[1]
+    step = max(1, int((3.0e7 if gpu else 2.0e6) // max(len(r), len(e))))
+
+    def block(m0: int) -> np.ndarray:
         g, c = G[:, m0 : m0 + step], C[:, m0 : m0 + step]
         if gpu:
             A = torch.zeros((len(key2), g.shape[1]), dtype=g.dtype, device="cuda").index_add_(0, dest, g[e] * g[f] + c[e] * c[f].conj())
@@ -130,8 +137,9 @@ def _block_moments(T: int, a: np.ndarray, b: np.ndarray, G: np.ndarray, C: np.nd
         As, Bs, At, Bt = A[s], B[s], A[t], B[t]
         s5 = (((As * At.conj() + Bs * Bt.conj()) * g[r]).real.sum(0) + ((As * Bt + Bs * At) * c[r].conj()).real.sum(0)) / 16.0
         m = [s1, s2, s3, s4, s5]
-        out.append(np.stack([np.full(g.shape[1], 2.0 * T)] + [np.asarray(v.cpu() if gpu else v, dtype=np.float64) for v in m], axis=1))
-    return np.concatenate(out)
+        return np.stack([np.full(g.shape[1], 2.0 * T)] + [np.asarray(v.cpu() if gpu else v, dtype=np.float64) for v in m], axis=1)
+
+    return np.concatenate([block(m0) for m0 in range(0, M, step)] if gpu else share_out(block, list(range(0, M, step))))
 
 
 class TileNull:
@@ -172,6 +180,8 @@ class TileNull:
         r2 = np.concatenate([r + d for d, r in enumerate(r1)])
         r1 = np.concatenate(r1)
         key, pair = np.unique(tile[r1] * self.T + tile[r2], return_inverse=True)
+        self.a, self.b, h = key // self.T, key % self.T, w.sum(axis=1)                    # pairs of tiles that share cells
+        self.products = sp.csr_matrix((h[r1] * h[r2], (pair.ravel(), cell[r1])), shape=(len(key), n))          # of the weights of a cell in both
         o = np.argsort(pair.ravel(), kind="stable")
         r1, r2, pair = r1[o], r2[o], pair.ravel()[o]
         begin = np.r_[np.flatnonzero(np.r_[True, pair[1:] != pair[:-1]]), len(pair)]
@@ -185,12 +195,15 @@ class TileNull:
         fft = (lambda v, ax: torch.fft.rfftn(v, dim=ax)) if self._gpu else (lambda v, ax: rfftn(v, axes=ax))  # noqa: E731
         a, b, pair_d, base, w, apart, stride, dims, flat_d = (put(v) for v in (r1, r2, pair, base, w, apart, stride.copy(), dims, flat))
         corners, sum_d, use = [put(two[:, i].copy()) for i in range(2)], put(sums), [put(np.flatnonzero(which.ravel() == s)) for s in range(len(sums))]
-        step = max(1, int(4_000_000 // size))
-        self.lam, self.nu = [], []
+        step = max(1, (4_000_000 if self._gpu else 1_000_000) // size)
+        self.lam, self.nu, self.expected = [], [], []
         for v in profiles:
-            v = put(np.asarray(v, dtype=np.float64)[cell] / max(float(np.mean(v)), 1e-300))
+            v = np.asarray(v, dtype=np.float64) / max(float(np.mean(v)), 1e-300)
+            self.expected.append(self.products @ v)
+            v = put(v[cell])
             G, C = np.empty((len(key), self.M), np.complex64), np.empty((len(key), self.M), np.complex64)
-            for p0 in range(0, len(key), step):
+
+            def block(p0: int, G=G, C=C, v=v) -> None:
                 p1 = min(len(key), p0 + step)
                 sl = slice(int(begin[p0]), int(begin[p1]))
                 i, j, p = a[sl], b[sl], pair_d[sl] - p0
@@ -203,47 +216,32 @@ class TileNull:
                     for s in range(len(sums))
                 )
                 C[p0:p1] = get(fft(grids.reshape((p1 - p0,) + shape), tuple(range(1, len(shape) + 1))).reshape(p1 - p0, -1)[:, flat_d])
-            x, m = self._nodes(key // self.T, key % self.T, G, C)
-            self.lam.append(x)
-            self.nu.append(m)
-        self.lam, self.nu = np.stack(self.lam), np.stack(self.nu)  # (profiles, M, nodes)
 
-    def _nodes(self, a: np.ndarray, b: np.ndarray, G: np.ndarray, C: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Covariance of all tiles at every frequency, reduced to its eigenvalues, or to a Gauss rule for them when tiles are many."""
-        T = self.T
-        if T > _FULL_TILES:
-            x, m = _gauss_rule(_block_moments(T, a, b, G, C, self._gpu))
-            return x[:, ::-1], m[:, ::-1]
-        if T == 1:
-            g, c = G[0].real.astype(np.float64), np.abs(C[0]).astype(np.float64)
-            return np.maximum(0.5 * np.stack([g + c, g - c], axis=1), 0.0), np.ones((self.M, 2))
-        nodes = []
-        chunk = max(1, min(4096, int(5.0e8 // (8 * (2 * T) ** 2))))
-        for m0 in range(0, self.M, chunk):
-            g, c = G[:, m0 : m0 + chunk].T.astype(np.complex128), C[:, m0 : m0 + chunk].T.astype(np.complex128)
-            S = np.zeros((len(g), 2 * T, 2 * T))
-            S[:, a, b] = S[:, b, a] = 0.5 * (g + c).real
-            S[:, T + a, T + b] = S[:, T + b, T + a] = 0.5 * (g - c).real
-            S[:, a, T + b] = S[:, T + b, a] = 0.5 * (c - g).imag
-            S[:, T + a, b] = S[:, b, T + a] = 0.5 * (c + g).imag
-            ev = torch.linalg.eigvalsh(torch.from_numpy(S).cuda()).cpu().numpy() if self._gpu else np.linalg.eigvalsh(S)
-            nodes.append(np.maximum(ev[:, ::-1], 0.0))
-        return np.concatenate(nodes), np.ones((self.M, 2 * T))
+            [block(p0) for p0 in range(0, len(key), step)] if self._gpu else share_out(block, list(range(0, len(key), step)))
+            x, m = _gauss_rule(_block_moments(self.T, self.a, self.b, G, C, self._gpu))
+            self.lam.append(x[:, ::-1])
+            self.nu.append(m[:, ::-1])
+        self.lam, self.nu, self.expected = np.stack(self.lam), np.stack(self.nu), np.stack(self.expected)  # (profiles, M, nodes) and (profiles, pairs)
 
-    def min_pvalues(self, power: np.ndarray, share: np.ndarray, n_top: int = 24) -> np.ndarray:
+    def min_pvalues(self, power: np.ndarray, share: np.ndarray, own: np.ndarray, n_top: int = 24) -> np.ndarray:
         """
         Smallest p-value over the M tested frequencies, corrected for having looked at all of them.
-        power (genes, M): mean tile power of marks with unit mean square. share (genes, profiles): how a gene's variance divides over
-        the profiles. Adding sorted spectra bounds the spectrum of the sum from above, so mixing profiles can only be conservative.
+        power (genes, M): mean power of the tiles. share (genes, profiles): how a gene's variance divides over the profiles. Adding sorted spectra
+        bounds the spectrum of the sum from above, so mixing profiles can only be conservative. own (genes, pairs of tiles): the products of weights
+        times the squares of the marks of this very gene, summed over the cells (self.products @ squares). They are the covariance of the tiles for
+        marks of these sizes, but for phases, which cancel in its spectral moments: these change by the same factors at every frequency.
         The tail is evaluated at the n_top frequencies that lead under each of two cheap orderings.
         """
         if self.M == 0:
             return np.ones(power.shape[0])
         step = max(1, int(4_000_000 // self.M))
-        return np.concatenate([self._min_pvalues(power[i : i + step], share[i : i + step], n_top) for i in range(0, power.shape[0], step)])
+        return np.concatenate([self._min_pvalues(power[i : i + step], share[i : i + step], own[i : i + step], n_top) for i in range(0, power.shape[0], step)])
 
-    def _min_pvalues(self, power: np.ndarray, share: np.ndarray, n_top: int) -> np.ndarray:
-        G, Q = power.shape[0], power * self.T
+    def _min_pvalues(self, power: np.ndarray, share: np.ndarray, own: np.ndarray, n_top: int) -> np.ndarray:
+        G, expected, diagonal = power.shape[0], share @ self.expected, self.a == self.b
+        unit = np.maximum(own[:, diagonal].sum(axis=1) / np.maximum(expected[:, diagonal].sum(axis=1), 1e-300), 1e-300)[:, None]
+        moments = lambda S: _block_moments(self.T, self.a, self.b, S.T.astype(np.complex128), np.zeros(S.T.shape, np.complex128), self._gpu)  # noqa: E731
+        Q, change = power * self.T / unit, moments(own / unit) / moments(expected)
         nl = self.nu * self.lam
         mean, half_var, top = share @ nl.sum(axis=2), share @ (nl * self.lam).sum(axis=2), share @ self.lam[:, :, 0]
         z = np.maximum(Q / np.maximum(mean, 1e-300), 1e-300)
@@ -253,6 +251,7 @@ class TileNull:
         c = np.concatenate([np.argpartition(-s, nt - 1, axis=1)[:, :nt] for s in (s1, s2)], axis=1)
         g, m = np.repeat(np.arange(G), c.shape[1]), c.ravel()
         lam, nu = np.einsum("nl,lnj->nj", share[g], self.lam[:, m]), np.einsum("nl,lnj->nj", share[g], self.nu[:, m])
+        lam, nu = _gauss_rule(np.einsum("nj,njk->nk", nu, lam[:, :, None] ** np.arange(6)) * change[g])
         lp = log_tail_weighted_chi2(Q[g, m], lam, nu).reshape(G, -1).min(axis=1)
         sidak = -np.expm1(self.M * np.log1p(-np.minimum(np.exp(lp), 1.0 - 1e-15)))
         return np.where(lp + np.log(self.M) < -12.0, np.exp(np.maximum(lp + np.log(self.M), -690.0)), sidak)

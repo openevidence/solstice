@@ -10,9 +10,10 @@ Noise floor. The first gain of structureless twins of the same tissue: same cell
 are what smoothing removed, with a random sign per cell. A price per domain below the floor would split pure noise. Twins are drawn
 until the count no longer depends on which ones were drawn.
 Count. If the gains that stand clear of the floor also stand clear of everything after them, the tissue is made of that many flat
-domains, and that is the count. Otherwise it is graded and has no true count: no admissible price tau of a domain is privileged, so
-log(tau) is uniform, K has weight log(g_K / g_{K+1}), and the count is the weighted median: half of the admissible prices ask for
-fewer domains, half for more.
+domains, and that is the count. Otherwise no admissible price tau of a domain is privileged, so log(tau) is uniform, K has weight
+log(g_K / g_{K+1}), and the count is the weighted median: half of the admissible prices ask for fewer domains, half for more.
+Flat or graded. An even slope cut in two leaves halves with half the mass and a quarter of the variance: the next gain is an eighth of the
+last. A tissue is flat if the gain drops more than that behind the last domain that is counted.
 
 Everything is an average per cell, so copies of a tissue change nothing. READ_RANGE is the one convention: how far up the count
 axis a reader looks. It only matters on graded tissue.
@@ -25,6 +26,7 @@ from scipy.stats import t as student_t
 
 READ_RANGE = 16.0
 CLEAR = 3.0
+SLOPE = 8.0
 MAX_TWINS = 64
 FOREST = tuple((n, by_value) for by_value in (False, True) for n in range(32, 65, 4))
 
@@ -114,6 +116,11 @@ def count_from_gains(g: np.ndarray, floor: float) -> tuple[int, bool]:
     return (int(np.searchsorted(c, 0.5 * c[-1])) + 2 if c[-1] > 0 else 2), False
 
 
+def is_flat(g: np.ndarray, floor: float, k: int) -> bool:
+    """Is the tissue made of k flat domains? The gain drops more behind the last of them than it can on a slope."""
+    return bool(2 <= k <= len(g) and g[k - 2] > CLEAR * floor and g[k - 2] > SLOPE * g[k - 1])
+
+
 def noise_floor(g: np.ndarray, removed: np.ndarray, T: np.ndarray, order: np.ndarray, smooth, stream: int = 5) -> tuple[float, int, list[int]]:
     """
     Mean log first gain of structureless twins, one leaf cut each, going round the forest. Twins are drawn 2, 4, 8, ... until every
@@ -146,4 +153,4 @@ def domain_count(U: np.ndarray, Z: np.ndarray, removed: np.ndarray, order: np.nd
     g = np.exp(np.mean([x[: min(map(len, logs))] for x in logs], axis=0))
     floor, twins, counts = noise_floor(g, removed, T, order, smooth, stream)
     k, exact = count_from_gains(g, floor)
-    return k, {"gains": g, "floor": floor, "exact": exact, "twins": twins, "counts": counts}
+    return k, {"gains": g, "floor": floor, "exact": exact, "flat": is_flat(g, floor, k), "twins": twins, "counts": counts}

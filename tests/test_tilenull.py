@@ -40,8 +40,9 @@ def test_covariance_spectrum_matches_brute_force(ndim, n, side, cap):
         lam, nu = null.lam[0, pos[k]], null.nu[0, pos[k]]
         assert np.isclose(np.sum(lam * nu), ev.sum(), rtol=1e-5)
         assert np.isclose(np.sum(lam**2 * nu), np.sum(ev**2), rtol=1e-4)
-        if null.T <= 32:
-            assert np.allclose(np.sort(lam), np.sort(np.maximum(ev, 0.0)), rtol=1e-4, atol=1e-5 * ev.max())
+        far = ev.sum() + np.array([4.0, 8.0, 12.0]) * np.sqrt(2.0 * np.sum(ev**2))
+        exact, three = (log_tail_weighted_chi2(far, np.tile(a, (3, 1)), np.tile(b, (3, 1))) for a, b in ((np.maximum(ev, 0.0), np.ones(len(ev))), (lam, nu)))
+        assert np.allclose(three, exact, rtol=0.02)
     if cap == 32:
         assert null.T > 1
 
@@ -70,9 +71,24 @@ def test_leading_frequencies_hold_the_minimum():
     null = TileNull(g, kv, [np.ones(2500)])
     Z = rng.standard_normal((2500, 40))
     Z /= np.sqrt(np.mean(Z**2, axis=0))
-    P = g.power_spectrum_batch(Z)[:, kv]
+    P, squares = g.power_spectrum_batch(Z)[:, kv], (null.products @ Z**2).T
     one = np.ones((40, 1))
-    assert np.allclose(null.min_pvalues(P, one), null.min_pvalues(P, one, n_top=null.M), rtol=1e-9)
+    assert np.allclose(null.min_pvalues(P, one, squares), null.min_pvalues(P, one, squares, n_top=null.M), rtol=1e-9)
+
+
+def test_marks_crowded_into_one_tile_are_judged_as_such():
+    """Twenty equal marks at random places, but eight of them in one corner: the tile that holds them makes the power uneven, not a stripe."""
+    rng = np.random.default_rng(8)
+    c = rng.uniform(0.0, 200.0, (4000, 2))
+    g = NyquistGrid(c, h0=1.0, L_omega=200.0, max_dim=32)
+    kv = _band(g)
+    null = TileNull(g, kv, [np.ones(4000)])
+    corner, Z = np.flatnonzero((c < 40.0).all(axis=1)), np.zeros((4000, 200))
+    for j in range(200):
+        Z[np.r_[rng.choice(corner, 8, replace=False), rng.choice(4000, 12, replace=False)], j] = 1.0
+    Z -= Z.mean(axis=0)
+    p = null.min_pvalues(g.power_spectrum_batch(Z, mean=np.ones(4000))[:, kv], np.ones((200, 1)), (null.products @ Z**2).T)
+    assert null.T > 8 and np.mean(p < 0.05) < 0.08 and p.min() > 1e-4
 
 
 @pytest.mark.parametrize("form", ["counts", "detected", "log"])

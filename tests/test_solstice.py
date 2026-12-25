@@ -899,29 +899,29 @@ def test_v070_serial_section_conductance_scales_with_inverse_dz():
 
 def test_v070_sparse_rin_parity_and_component_centering():
     """Verify exact sparse Blom RIN parity (incl. negatives & explicit zeros) and ker(K) component centering."""
+    from scipy.sparse.csgraph import connected_components
     from scipy.stats import norm, rankdata
-    from solstice.svg import _sparse_rin_col, _build_component_projector, _center_by_component
+    from solstice.arrays import Arrays, Level
+    from solstice.svg import _normal_scores
 
     rng = np.random.default_rng(704)
     arr = rng.choice([-3.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 2.0], size=(400, 6))
-    Xsp = sp.csc_matrix(arr)
-    Xsp.data = Xsp.data.copy()
+    r_sp = _normal_scores(sp.csc_matrix(arr))
     for j in range(6):
-        r_sp = _sparse_rin_col(Xsp[:, j], 400)
         rk = rankdata(arr[:, j])
         ri = norm.ppf((rk - 0.375) / 400.25)
         r_dn = (ri - ri.mean()) / max(ri.std(), 1.0)
-        assert np.allclose(r_sp, r_dn, atol=1e-12)
+        assert np.allclose(r_sp[:, j], r_dn, atol=1e-12)
 
     # Disconnected single isolated cell far from a cluster
     c_main = _jittered_grid(8, 8, 10.0, rng)
     coords = np.vstack([c_main, np.array([[5000.0, 5000.0]])])
     dec = SpatialComplex(coords, device="cpu", seed=0)
-    n_cc, lbl, inv = _build_component_projector(dec)
+    n_cc, piece = connected_components(dec.G0, directed=False)
     assert n_cc >= 2
     Y = rng.normal(size=(len(coords), 3))
     Y[-1] = [100.0, -50.0, 25.0]
-    Yc = _center_by_component(Y, n_cc, lbl, inv)
+    Yc = Level(Arrays(False), dec, piece, piece, 1).centre(Y)
     assert np.allclose(Yc[-1], 0.0, atol=1e-12), f"Isolated node not zeroed: {Yc[-1]}"
 
 

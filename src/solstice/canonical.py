@@ -26,6 +26,28 @@ def canonical_cell_order(
     return np.lexsort(tuple(keys)).astype(np.int64)
 
 
+def compact_groups(coords: np.ndarray, part: np.ndarray, order: np.ndarray, most: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Groups of at most so many cells next to each other: every part is halved across its longest side until it is small enough. Returns the cells
+    sorted by group, and for each of them the number of its group inside its part and its place in the group. Parts that are copies of each other
+    are divided alike.
+    """
+    n = len(coords)
+    o = order[np.argsort(part[order], kind="stable")]
+    whole = np.unique(part[o], return_inverse=True)[1].ravel()
+    c, g = coords[o], whole
+    while True:
+        first = np.flatnonzero(np.r_[True, np.diff(g) != 0])
+        size = np.diff(np.r_[first, n])
+        if size.max() <= most:
+            return o, g - g[np.searchsorted(whole, whole)], np.arange(n) - np.repeat(first, size)
+        axis = np.argmax(np.maximum.reduceat(c, first) - np.minimum.reduceat(c, first), axis=1)
+        p = np.lexsort((c[np.arange(n), np.repeat(axis, size)], g))
+        c, o = c[p], o[p]
+        right = (np.arange(n) - np.repeat(first, size) >= np.repeat((size + 1) // 2, size)) & np.repeat(size > most, size)
+        g = np.cumsum(np.r_[0, np.diff(2 * g + right) != 0])
+
+
 def is_raw_integer_counts(X: np.ndarray | sp.spmatrix) -> bool:
     """Detect non-negative integer raw counts across all entries (no prefix bias, no max > 30 assay failure)."""
     if sp.issparse(X):
@@ -773,36 +795,20 @@ def fit_binary_iv_cloglog_chunk(
 
 
 def liu_tang_zhang_chi2_pvalues(
-    Q_arr: np.ndarray,
-    mu_arr: np.ndarray,
-    var_arr: np.ndarray,
-    c3_arr: np.ndarray,
-    valid_mask: np.ndarray | None = None,
+    Q: np.ndarray, mean: np.ndarray, variance: np.ndarray, third: np.ndarray, valid_mask: np.ndarray | None = None
 ) -> np.ndarray:
     """
-    Vectorized Liu-Tang-Zhang (2009) 3-moment shifted chi^2 tail probabilities for quadratic forms Q = r^T A r.
-    Matches exact mean (mu), variance (var), and 3rd cumulant (c3), reducing to exact Satterthwaite when eigenvalues are equal.
+    Tail of a quadratic form by a gamma law with its mean, variance and third cumulant (Liu, Tang & Zhang 2009): shape 4 / skewness^2, scale skewness x
+    deviation / 2, moved to the mean. A shape under 1/2 (one square) means that a few pairs of cells decide: then the shape is 1/2 and the scale is kept, so that
+    the tail falls as it should and the rest errs on the safe side.
     """
-    Q = np.asarray(Q_arr, dtype=np.float64)
-    mu = np.broadcast_to(np.asarray(mu_arr, dtype=np.float64), Q.shape)
-    var = np.broadcast_to(np.asarray(var_arr, dtype=np.float64), Q.shape)
-    c3 = np.broadcast_to(np.asarray(c3_arr, dtype=np.float64), Q.shape)
-    ok = (mu > 1e-15) & (var > 1e-15)
-    if valid_mask is not None:
-        ok = ok & np.asarray(valid_mask, dtype=bool)
-    out = np.ones(Q.shape, dtype=np.float64)
-    if not np.any(ok):
-        return out
-    Qo = np.maximum(Q[ok], 0.0)
-    muo = mu[ok]
-    vo = var[ok]
-    sigo = np.sqrt(vo)
-    # 3-moment skewness s1 = c3 / var^(3/2); lower-bound by 2-moment Satterthwaite skewness 2*sigo/muo
-    s_min = 2.0 * sigo / np.maximum(muo, 1e-15)
-    s1 = np.maximum(c3[ok] / np.maximum(vo * sigo, 1e-30), s_min)
-    l_df = np.maximum(8.0 / np.maximum(s1 * s1, 1e-15), 1e-3)
-    q_star = np.maximum(((Qo - muo) / sigo) * np.sqrt(2.0 * l_df) + l_df, 0.0)
-    out[ok] = np.clip(gammaincc(0.5 * l_df, 0.5 * q_star), 1e-300, 1.0)
+    Q, mean, variance, third = np.broadcast_arrays(*(np.asarray(v, dtype=np.float64) for v in (Q, mean, variance, third)))
+    ok = (mean > 1e-15) & (variance > 1e-15) & (True if valid_mask is None else np.asarray(valid_mask, dtype=bool))
+    out = np.ones(Q.shape)
+    q, m, sd = np.maximum(Q[ok], 0.0), mean[ok], np.sqrt(variance[ok])
+    skewness = np.maximum(third[ok] / sd ** 3, 2.0 * sd / m)                  # of a sum of squares at least 2 deviations / mean
+    shape = np.maximum(4.0 / skewness ** 2, 0.5)
+    out[ok] = np.clip(gammaincc(shape, np.maximum((q - m) / (0.5 * skewness * sd) + shape, 0.0)), 1e-300, 1.0)
     return out
 
 

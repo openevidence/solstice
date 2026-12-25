@@ -254,8 +254,6 @@ class SOLSTICE:
             adata.uns["solstice_meta"]["svg_exposure_mode"] = svg_res.exposure_mode
             adata.uns["solstice_meta"]["svg_exposure_max_log"] = float(svg_res.exposure_max_log)
             adata.uns["solstice_meta"]["svg_exposure_rms_log"] = float(svg_res.exposure_rms_log)
-            adata.uns["solstice_meta"]["svg_n_half"] = int(svg_res.n_half)
-            adata.uns["solstice_meta"]["svg_achieved_rel_se"] = svg_res.achieved_rel_se
 
         if lr_pairs is not None and len(lr_pairs) > 0:
             ccc = self.find_signaling(
