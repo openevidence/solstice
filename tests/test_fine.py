@@ -8,23 +8,28 @@ from solstice.fine import _best_level, _next_max, depth_law, depth_scales
 from solstice.geometry import SpatialComplex
 
 
-def _bands(small=None, side=36, seed=0, fold=4.0, depth=lambda x, rng: rng.lognormal(0.0, 0.3, len(x)), plain_genes=0):
-    """Three bands, and a small structure with raised genes of its own: ("layer", rows) or ("niche", cells). plain_genes: genes without pattern."""
+def _bands(small=None, side=36, seed=0, fold=4.0, depth=lambda x, rng: rng.lognormal(0.0, 0.3, len(x)), plain_genes=0, hidden=False):
+    """
+    Three bands, and a small structure with raised genes of its own: ("layer", rows) or ("niche", cells). plain_genes: genes without pattern.
+    hidden: the structure keeps the raised genes of the band around it.
+    """
     rng = np.random.default_rng([71, seed])
     gx, gy = np.meshgrid(np.arange(side, dtype=float), np.arange(side, dtype=float))
     c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (side * side, 2))
     y = np.minimum((gx.ravel() / side * 3).astype(int), 2)
+    band = y.copy()
     if small is not None and small[0] == "layer":
         y[np.abs(gy.ravel() - side // 2 + 0.5) < small[1] / 2] = 3
     elif small is not None:
-        centre = rng.uniform(0.25 * side, 0.75 * side, 2)
+        centre = np.array([0.5, 0.4]) * side if hidden else rng.uniform(0.25 * side, 0.75 * side, 2)          # hidden: inside one band
         y[np.argsort(np.linalg.norm(c - centre, axis=1))[: small[1]]] = 3
     base = rng.gamma(0.7, 1.0, 120) + 0.05
     mu = np.tile(base, (4, 1))
     for k in range(4):
         mu[k, 25 * k : 25 * k + 25] *= fold
     mu = np.hstack([mu, np.tile(rng.gamma(0.7, 1.0, plain_genes) * 0.5, (4, 1))])
-    X = rng.poisson(0.6 * mu[y] * depth(gx.ravel() / side, rng)[:, None]).astype(np.float32)
+    mu = np.where((hidden & (y == 3))[:, None], np.maximum(mu[y], mu[band]), mu[y])
+    X = rng.poisson(0.6 * mu * depth(gx.ravel() / side, rng)[:, None]).astype(np.float32)
     return sp.csr_matrix(X), c, y
 
 
@@ -46,6 +51,26 @@ def test_structures_a_few_cells_wide_are_found_and_carried_over(small, given):
     assert np.mean(alone == out.domains) > 0.95
 
 
+@pytest.mark.parametrize("seed", range(3))
+def test_a_niche_of_twenty_cells_is_found_in_large_tissue(seed):
+    X, c, y = _bands(("niche", 20), side=90, seed=seed)
+    for k in (None, 4):
+        out = DomainModel(seed=0).fit(SpatialComplex(c, device="cpu", seed=0), X, n_domains=k)
+        assert out.n_domains == 4 and _f1(out.domains, y == 3) > 0.9
+
+
+@pytest.mark.parametrize("plain_genes", [0, 1000])
+def test_a_niche_that_keeps_the_genes_of_its_band_is_found(plain_genes):
+    """Nothing that tells the bands apart shows it: its own genes have to be found first, place by place."""
+    X, c, y = _bands(("niche", 20), side=45, plain_genes=plain_genes, hidden=True)
+    dec, model = SpatialComplex(c, device="cpu", seed=0), DomainModel(seed=0)
+    out = model.fit(dec, X, n_domains=None)
+    assert out.n_domains == 4 and _f1(out.domains, y == 3) > 0.9 and np.mean(model.transform(dec, X).domains == out.domains) == 1.0
+    p, q = np.random.default_rng(1).permutation(len(c)), np.random.default_rng(2).permutation(X.shape[1])
+    again = DomainModel(seed=0).fit(SpatialComplex(c[p], device="cpu", seed=0), X[p][:, q], n_domains=None)
+    assert np.array_equal(again.domains, out.domains[p])
+
+
 def test_genes_without_pattern_do_not_make_flat_tissue_look_graded():
     """The smoothest of thousands of directions looks smooth on the cells it was chosen on; the count must not see it."""
     X, c, y = _bands(("niche", 20), plain_genes=1500)
@@ -53,7 +78,7 @@ def test_genes_without_pattern_do_not_make_flat_tissue_look_graded():
     out = model.fit(SpatialComplex(c, device="cpu", seed=0), X, n_domains=None)
     assert out.n_domains == 4 and _f1(out.domains, y == 3) > 0.95
     info = model.count_info_
-    assert info["flat"] and info["gains"][3] < 2 * info["floor"]
+    assert info["exact"] and info["gains"][3] < 2 * info["floor"]
 
 
 @pytest.mark.parametrize("seed", range(3))
@@ -62,6 +87,14 @@ def test_nothing_is_added_to_plain_bands_however_uneven_the_depth(seed):
     model = DomainModel(seed=0)
     out = model.fit(SpatialComplex(c, device="cpu", seed=0), X, n_domains=None)
     assert out.n_domains == 3 and not any(q["used"] for q in model.fine.found) and np.mean(out.domains[y == 1] == out.domains[y == 1][0]) > 0.97
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_nothing_is_added_to_small_plain_tissue_with_thousands_of_genes(seed):
+    """Programs chosen on the cells they are read off look like structures: whether there is one is decided on cells the programs did not see."""
+    X, c, y = _bands(side=30, seed=seed, plain_genes=2900, depth=lambda x, rng: 0.4 + 1.2 * x)
+    out = DomainModel(seed=0).fit(SpatialComplex(c, device="cpu", seed=0), X, n_domains=None)
+    assert out.n_domains == 3
 
 
 def test_depth_law_gives_every_cell_the_same_noise():
@@ -139,6 +172,109 @@ def test_detached_shuffled_copy_stays_single_domain_in_fit_and_transform():
                 f"transform != fit for n_domains={k_arg}, noise_first={noise_first}"
             )
 
+
+@pytest.mark.parametrize("seed", range(3))
+def test_a_mixed_domain_survives_beside_a_niche(seed):
+    """Three pure domains, a fourth mixed from their three cell types, and a niche of 25 cells of a fourth type inside the first."""
+    rng = np.random.default_rng([717, seed])
+    side, g = 48, np.arange(48.0)
+    c = np.column_stack([a.ravel() for a in np.meshgrid(g, g)]) + rng.normal(0, 0.05, (side * side, 2))
+    y = np.minimum((c[:, 0].clip(0) / side * 4).astype(int), 3)
+    kind = np.where(y < 3, y, rng.integers(0, 3, len(y)))
+    niche = np.argsort(np.linalg.norm(c - [side * rng.uniform(0.06, 0.2), side * rng.uniform(0.2, 0.8)], axis=1))[:25]
+    kind[niche], y[niche] = 3, 4
+    mu = np.tile(rng.gamma(0.6, 1.0, 200) + 0.05, (4, 1))
+    for k in range(4):
+        mu[k, 30 * k : 30 * (k + 1)] *= 4.0
+    X = rng.poisson(mu[kind] * rng.lognormal(0.0, 0.3, (len(y), 1))).astype(np.float32)
+    for n_domains in (None, 5, 4):                      # with one domain too few the niche is a part of the first domain
+        out = DomainModel(seed=0).fit(SpatialComplex(c, device="cpu", seed=0), X, n_domains=n_domains)
+        assert out.n_domains == (n_domains or 5) and _f1(out.domains, y == 3) > 0.9 and (n_domains == 4 or _f1(out.domains, y == 4) > 0.9)
+
+
+def test_mixeddom_domain_preserved_and_thin_niches_intact():
+    """Mixed-cell-type domains must survive fine.py at K=4, K=5, and auto-K while 2-cell layers & 20-cell niches stay intact."""
+    import scipy.sparse as sp
+    from solstice import SOLSTICE
+
+    def _best_f1(mask: np.ndarray, labels: np.ndarray) -> float:
+        return float(max(
+            2.0 * np.sum((labels == k) & mask) / (np.sum(labels == k) + np.sum(mask))
+            for k in np.unique(labels)
+        ))
+
+    # Part A: 3 pure domains + 1 mixed-cell-type domain (made of those 3 cell types) + 25-cell niche
+    rng = np.random.default_rng([717, 0])
+    s = 48
+    g = np.column_stack([a.ravel() for a in np.meshgrid(np.arange(float(s)), np.arange(float(s)))]) + rng.normal(0.0, 0.05, (s * s, 2))
+    y = np.minimum((g[:, 0].clip(0.0) / s * 4.0).astype(int), 3)
+    n = len(g)
+    kind = np.where(y < 3, y, rng.integers(0, 3, n))
+    cen = np.array([s * rng.uniform(0.06, 0.2), s * rng.uniform(0.2, 0.8)])
+    q_niche = np.argsort(np.linalg.norm(g - cen, axis=1))[:25]
+    kind[q_niche] = 3
+    G = 200
+    b = rng.gamma(0.6, 1.0, G) + 0.05
+    T = np.tile(b, (4, 1))
+    for q in range(4):
+        T[q, q * 30 : (q + 1) * 30] *= 5.0
+    X = sp.csr_matrix(rng.poisson(T[kind] * rng.lognormal(0.0, 0.3, (n, 1))).astype(np.float32))
+    mix_mask = y == 3
+    for k_arg in (4, 5, None):
+        res = SOLSTICE(device="cpu", seed=0).fit(X, g, n_domains=k_arg)
+        f1_mix = _best_f1(mix_mask, res.domains)
+        assert f1_mix >= 0.85, f"Mixed-cell-type domain lost at n_domains={k_arg}: F1={f1_mix:.3f}"
+
+    # Part B: 20-cell niche & 2-cell layer still recovered with F1 >= 0.95
+    rng2 = np.random.default_rng(2026)
+    s2 = 45
+    g2 = np.column_stack([a.ravel() for a in np.meshgrid(np.arange(float(s2)), np.arange(float(s2)))]) + rng2.normal(0.0, 0.05, (s2 * s2, 2))
+    y2 = np.minimum((g2[:, 0].clip(0.0) / s2 * 3.0).astype(int), 2)
+    niche2 = np.argsort(np.linalg.norm(g2 - np.array([22.0, 22.0]), axis=1))[:20]
+    y2[niche2] = 3
+    rates = np.full((4, 100), 0.15)
+    for k in range(4):
+        rates[k, k * 20 : (k + 1) * 20] = 3.0
+    X2 = sp.csr_matrix(rng2.poisson(rates[y2]).astype(np.float32))
+    res2 = SOLSTICE(device="cpu", seed=0).fit(X2, g2, n_domains=4)
+    niche_mask = np.zeros(len(g2), dtype=bool)
+    niche_mask[niche2] = True
+    assert _best_f1(niche_mask, res2.domains) >= 0.95
+
+
+def test_a_given_count_is_kept_in_torn_tissue():
+    """Twenty detached pieces of 49 shallow cells, every fourth of one kind only: no piece is thrown back to one domain when the count is given."""
+    rng = np.random.default_rng([91, 0])
+    q = np.column_stack([a.ravel() for a in np.meshgrid(np.arange(7.0), np.arange(7.0))])
+    c = np.vstack([q + [p % 5 * 19, p // 5 * 19] for p in range(20)]) + rng.normal(0, 0.05, (20 * 49, 2))
+    y = np.concatenate([np.full(49, 2) if p % 4 == 3 else (q[:, 0] >= 3.5).astype(int) for p in range(20)])
+    mu = np.tile(rng.gamma(0.7, 1.0, 120) + 0.05, (3, 1))
+    mu *= 15.0 / mu[0].sum()
+    for k in range(3):
+        mu[k, 30 * k : 30 * (k + 1)] *= 4.0
+    X = rng.poisson(mu[y] * rng.lognormal(0.0, 0.3, (len(y), 1))).astype(np.float32)
+    for n_domains in (3, None):
+        dec, model = SpatialComplex(c, device="cpu", seed=0), DomainModel(seed=0)
+        out = model.fit(dec, X, n_domains=n_domains)
+        assert np.array_equal(model.transform(dec, X).domains, out.domains)
+        assert n_domains is None or (out.n_domains == 3 and min(_f1(out.domains, y == k) for k in range(3)) > 0.95)
+
+
+@pytest.mark.parametrize("seed", [2026, 1, 2])
+@pytest.mark.parametrize("fold", [8.0, 20.0])
+def test_a_very_strong_niche_has_no_strangers(fold, seed):
+    """Cells at the borders of other bands that the smooth cut put into the niche go home, although they are half of all its cells."""
+    rng, side = np.random.default_rng(seed), 45
+    c = np.column_stack([a.ravel() for a in np.meshgrid(np.arange(float(side)), np.arange(float(side)))]) + rng.normal(0.0, 0.05, (side * side, 2))
+    y = np.minimum((c[:, 0].clip(0.0) / side * 3).astype(int), 2)
+    y[np.argsort(np.linalg.norm(c - 22.0, axis=1))[:20]] = 3
+    rates = np.full((4, 100), 3.0 / fold)
+    for k in range(4):
+        rates[k, 20 * k : 20 * (k + 1)] = 3.0
+    X = rng.poisson(rates[y]).astype(np.float32)
+    for n_domains in (4, None):
+        out = DomainModel(seed=0).fit(SpatialComplex(c, device="cpu", seed=0), X, n_domains=n_domains)
+        assert out.n_domains == 4 and _f1(out.domains, y == 3) > 0.95
 
 def test_two_sample_shuffled_copy_stays_single_domain_in_fit_and_transform():
     """Passing a real slide (with a small niche) plus its cell-permuted copy via samples=[0, 1] must keep the shuffled copy single-domain in fit() and transform()."""
@@ -258,16 +394,20 @@ def test_repeated_coords_equal_total_row_shuffle_invariant():
     rng = np.random.default_rng(1304)
     side = 24
     gx, gy = np.meshgrid(np.arange(float(side)), np.arange(float(side)))
-    c_raw = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (side * side, 2))
-    # Round coordinates to 2-spacing grid so multiple distinct cells share exact (x, y)!
+    c_raw = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.35, (side * side, 2))
     c = np.round(c_raw / 2.0) * 2.0
     N, G = len(c), 48
-    y = (c_raw[:, 0] >= side / 2.0).astype(int) + 2 * (c_raw[:, 1] >= side / 2.0).astype(int)
+    y = np.minimum((np.clip(c_raw[:, 0], 0.0, None) / side * 4.0).astype(int), 3)
 
-    # Build BOTH integer counts AND binary 0/1 matrices with IDENTICAL row totals across every cell!
-    # Every cell gets exactly 6 active genes (total = 6 for binary, total = 12 for counts) with domain-specific genes.
+    b = rng.gamma(0.7, 1.0, G) + 0.05
+    mu = np.tile(b, (4, 1))
+    for q in range(4):
+        mu[q, q * 10 : (q + 1) * 10] *= 3.0
+    mu *= 18.0 / mu.sum(axis=1).mean()
+    X_cnt = rng.poisson(mu[y]).astype(np.float32)
+
     X_bin = np.zeros((N, G), dtype=np.float32)
-    X_cnt = np.zeros((N, G), dtype=np.float32)
+    X_eq_cnt = np.zeros((N, G), dtype=np.float32)
     for i in range(N):
         base_g = y[i] * 10
         chosen = base_g + rng.choice(10, size=4, replace=False)
@@ -275,16 +415,175 @@ def test_repeated_coords_equal_total_row_shuffle_invariant():
         cols = np.concatenate([chosen, bg])
         X_bin[i, cols] = 1.0
         # All rows sum to exactly 12 with distinct per-gene count profiles
-        X_cnt[i, cols] = [4.0, 3.0, 2.0, 1.0, 1.0, 1.0]
-    for X_mat in (sp.csr_matrix(X_cnt), sp.csr_matrix(X_bin)):
-        m0 = SOLSTICE(device="cpu", seed=0)
-        r0 = m0.fit(X_mat, c, n_domains=4)
-        assert np.array_equal(r0.domains, m0.transform(X_mat, c).domains)
-        for sd in range(4):
-            rp = np.random.default_rng(400 + sd).permutation(N)
-            inv = np.empty(N, dtype=np.int64)
-            inv[rp] = np.arange(N)
-            ms = SOLSTICE(device="cpu", seed=0)
-            rs = ms.fit(X_mat[rp], c[rp], n_domains=4)
-            assert np.array_equal(rs.domains[inv], r0.domains)
-            assert np.array_equal(ms.transform(X_mat[rp], c[rp]).domains[inv], r0.domains)
+        X_eq_cnt[i, cols] = [4.0, 3.0, 2.0, 1.0, 1.0, 1.0]
+
+    for X_mat in (sp.csr_matrix(X_cnt), sp.csr_matrix(X_eq_cnt), sp.csr_matrix(X_bin)):
+        for k_arg in (4, None):
+            m0 = SOLSTICE(device="cpu", seed=0)
+            r0 = m0.fit(X_mat, c, n_domains=k_arg)
+            assert np.array_equal(r0.domains, m0.transform(X_mat, c).domains)
+            for sd in range(4):
+                rp = np.random.default_rng(400 + sd).permutation(N)
+                inv = np.empty(N, dtype=np.int64)
+                inv[rp] = np.arange(N)
+                ms = SOLSTICE(device="cpu", seed=0)
+                rs = ms.fit(X_mat[rp], c[rp], n_domains=k_arg)
+                assert np.array_equal(rs.domains[inv], r0.domains)
+                assert np.array_equal(ms.transform(X_mat[rp], c[rp]).domains[inv], r0.domains)
+
+
+def test_active_tie_half_length_crossfit_null_10k():
+    """Auto-K cross-fit null gate at N > 10,000 and G > 2,000 must slice _active_tie to training fold length."""
+    import scipy.sparse as sp
+    from solstice import SOLSTICE
+
+    rng = np.random.default_rng(101)
+    gx, gy = np.meshgrid(np.arange(102.0), np.arange(100.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (10200, 2))
+    X = sp.random(10200, 2100, density=0.004, format="csr", random_state=101, data_rvs=lambda s: rng.integers(1, 5, size=s).astype(np.float32))
+    rows_e = np.arange(2100) % 10200
+    X = (
+        X
+        + sp.csr_matrix((np.ones(2100, dtype=np.float32), (rows_e, np.arange(2100))), shape=(10200, 2100))
+        + sp.csr_matrix((np.ones(2100, dtype=np.float32), ((rows_e + 1) % 10200, np.arange(2100))), shape=(10200, 2100))
+    ).tocsr()
+    res = SOLSTICE(device="cpu", seed=0).fit(X, c, n_domains=None)
+    assert res.n_domains == 1
+
+
+def test_contrasts_canonical_order_above_witnesses():
+    """Passing cell_order into contrasts() keeps domain contrast directions invariant to row shuffles above WITNESSES=5000."""
+    from solstice.fine import contrasts
+
+    rng = np.random.default_rng(303)
+    N = 12000
+    c = rng.uniform(0.0, 100.0, (N, 2))
+    Z = rng.normal(0.0, 1.0, (N, 6))
+    z = (c[:, 0] >= 50.0).astype(np.int64)
+    Z[z == 0, 0] += 2.0
+    Z[z == 1, 1] += 2.0
+    s = np.ones(N)
+    o0 = np.lexsort((c[:, 1], c[:, 0]))
+    u0 = contrasts(Z[o0], s[o0], z[o0])
+    p = rng.permutation(N)
+    cp, Zp, sp_, zp = c[p], Z[p], s[p], z[p]
+    op = np.lexsort((cp[:, 1], cp[:, 0]))
+    up = contrasts(Zp[op], sp_[op], zp[op])
+    assert float(np.max(np.abs(np.abs(u0) - np.abs(up)))) < 1e-12
+
+
+def test_taken_in_canonical_csr_and_transform_tie_restore():
+    """taken_in() produces bit-identical CSR K/G0 across row shuffles, and transform() restores _active_tie."""
+    import scipy.sparse as sp
+    from solstice import SOLSTICE, SpatialComplex
+    from solstice.canonical import canonical_cell_order
+
+    rng = np.random.default_rng(404)
+    side = 16
+    gx, gy = np.meshgrid(np.arange(float(side)), np.arange(float(side)))
+    c = np.round((np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.25, (side * side, 2))) / 2.0) * 2.0
+    y = (c[:, 0] >= side / 2.0).astype(int)
+    X = sp.csr_matrix(rng.poisson(np.where(y[:, None] == 0, 0.5, 3.0), (len(c), 24)).astype(np.float32))
+    p = rng.permutation(len(c))
+
+    dec0 = SpatialComplex(c, device="cpu", seed=0)
+    decp = SpatialComplex(c[p], device="cpu", seed=0)
+    k0 = DomainModel._content_tie_key(X, np.asarray(X.sum(1)).ravel())
+    kp = DomainModel._content_tie_key(X[p], np.asarray(X[p].sum(1)).ravel())
+    o0 = canonical_cell_order(c, dec0.sample_codes, tie_key=k0)
+    op = canonical_cell_order(c[p], decp.sample_codes, tie_key=kp)
+    t0, tp = dec0.taken_in(o0), decp.taken_in(op)
+    assert np.array_equal(t0.K.indptr, tp.K.indptr)
+    assert np.array_equal(t0.K.indices, tp.K.indices)
+    assert np.array_equal(t0.K.data, tp.K.data)
+    assert np.array_equal(t0.G0.indptr, tp.G0.indptr)
+    assert np.array_equal(t0.G0.indices, tp.G0.indices)
+    assert np.array_equal(t0.G0.data, tp.G0.data)
+
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit(X, c, n_domains=2)
+    tie_before = m.domain_model_._active_tie.copy()
+    m.transform(X[:20], c[:20])
+    assert np.array_equal(m.domain_model_._active_tie, tie_before)
+
+
+def test_pieces_worth_least_cost_bound():
+    """_pieces_worth caps gain by least_cost so a pocket matching another existing domain is not scored as needing a new profile."""
+    from solstice.fine import _Cells, _Contacts, _pieces_worth
+
+    side = 20
+    gx, gy = np.meshgrid(np.arange(float(side)), np.arange(float(side)))
+    c = np.column_stack([gx.ravel(), gy.ravel()])
+    N = len(c)
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    # Two domains: left (0) mean [0, 0], right (1) mean [6, 0]; plant a 25-cell pocket inside domain 0 whose expression matches domain 1!
+    z = (gx.ravel() >= side / 2.0).astype(np.int64)
+    rng = np.random.default_rng(701)
+    Z = rng.normal(0.0, 0.3, (N, 2))
+    Z[z == 1, 0] += 6.0
+    pocket = np.flatnonzero((gx.ravel() >= 2) & (gx.ravel() <= 6) & (gy.ravel() >= 7) & (gy.ravel() <= 11))
+    Z[pocket, 0] += 6.0
+    t = _Contacts(dec.G0.tocsr())
+    cells = _Cells(Z, np.ones(N), z, 2, t)
+    cost_new = cells.cost_apart(pocket)
+    _, gain = _pieces_worth(cells, t, pocket, cost_new)
+    # Without least_cost bound, gain vs z==0 would be > +300; with least_cost bound, pocket already matches domain 1 so gain is tiny/non-positive!
+    assert float(gain.max()) < 50.0
+
+
+def test_hot_places_mapped_back_on_duplicate_coords():
+    """When duplicate coordinates trigger canonicalization, hot_['places'] must index the caller's original row order."""
+    import scipy.sparse as sp
+    from solstice import SOLSTICE
+
+    rng = np.random.default_rng(702)
+    side = 32
+    gx, gy = np.meshgrid(np.arange(float(side)), np.arange(float(side)))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.04, (side * side, 2))
+    # Force a duplicate coordinate pair so canonicalization runs
+    c[1] = c[0]
+    N, G = len(c), 120
+    y = (gx.ravel() >= side / 2.0).astype(int)
+    X = rng.poisson(np.where(y[:, None] == 0, 1.5, 1.5), (N, G)).astype(np.float32)
+    X[y == 0, :20] = rng.poisson(4.0, (int((y == 0).sum()), 20))
+    X[y == 1, 20:40] = rng.poisson(4.0, (int((y == 1).sum()), 20))
+    niche = np.argsort(np.linalg.norm(c - [8.0, 16.0], axis=1))[:20]
+    X[np.ix_(niche, np.arange(60, 85))] = rng.poisson(9.0, (20, 25))
+    # Permute rows so caller order != canonical order
+    p = rng.permutation(N)
+    inv = np.empty(N, dtype=np.int64)
+    inv[p] = np.arange(N)
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit(sp.csr_matrix(X[p]), c[p], n_domains=None)
+    places = m.domain_model_.hot_.get("places", []) if getattr(m.domain_model_, "hot_", None) else []
+    assert len(places) > 0
+    # Every reported place in caller indices must land inside the permuted niche!
+    niche_in_caller = set(inv[niche].tolist())
+    assert set(places) <= niche_in_caller, f"Unmapped hot_ places: {places} vs niche {sorted(niche_in_caller)[:5]}"
+
+
+def test_fine_small_niche_apart_loop_blocks_detached_pocket():
+    """_dissolve(..., small=k) must prevent cells of a dissolved domain from jumping into a disconnected small structure."""
+    from solstice.fine import _Cells, _Contacts, _dissolve
+
+    side = 24
+    gx, gy = np.meshgrid(np.arange(float(side)), np.arange(float(side)))
+    c = np.column_stack([gx.ravel(), gy.ravel()])
+    N = len(c)
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    rng = np.random.default_rng(703)
+    Z = rng.normal(0.0, 0.25, (N, 2))
+    # Domain 0 = background [0, 0], domain 1 = detached pocket [5, 0] (to dissolve), domain 2 = small niche [5, 0] far away
+    pocket_dissolve = np.flatnonzero((gx.ravel() >= 14) & (gx.ravel() <= 17) & (gy.ravel() >= 10) & (gy.ravel() <= 13))
+    pocket_small = np.flatnonzero((gx.ravel() >= 3) & (gx.ravel() <= 6) & (gy.ravel() >= 10) & (gy.ravel() <= 13))
+    Z[pocket_dissolve, 0] += 5.0
+    Z[pocket_small, 0] += 5.0
+    z = np.zeros(N, dtype=np.int64)
+    z[pocket_dissolve] = 1
+    z[pocket_small] = 2
+    t = _Contacts(dec.G0.tocsr())
+    cells = _Cells(Z, np.ones(N), z, 3, t)
+    _, z2 = _dissolve(cells, t, k=1, small=2)
+    # Detached dissolved pocket must fall back to background 0, NOT jump across space to disconnected small niche 2!
+    assert int((z2[pocket_small] == 2).sum()) == len(pocket_small)
+    assert int((z2[pocket_dissolve] == 2).sum()) == 0

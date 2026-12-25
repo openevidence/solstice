@@ -40,6 +40,7 @@ from .sections import section_efficiencies
 from .geometry import SpatialComplex
 from .fine import FineStep, contrasts, depth_law, depth_scales, local_programs
 from .resolution import domain_count
+from .scan import hot_programs
 from .solver import share_out
 
 _CV_BASE_LADDER = (0.75, 1.25, 2.0, 3.0, 4.0)
@@ -962,12 +963,17 @@ class _BetweenPlaceBinary(_BinaryCloglogMatrix):
         return out
 
 
-def _extend_basis(V: np.ndarray, more: np.ndarray) -> np.ndarray:
-    """Orthonormal columns V, and what the columns of `more` add to them."""
-    if more.shape[1] == 0:
-        return V
-    U, s, _ = np.linalg.svd(more - V @ (V.T @ more), full_matrices=False)
-    return np.hstack([V, U[:, s > 0.05]])
+def _common_basis(V: np.ndarray, first: int) -> np.ndarray:
+    """B such that the columns of V @ B are orthonormal: they span the first columns of V, and what each of the others adds to them."""
+    size = np.maximum(np.linalg.norm(V, axis=0), 1e-300)
+    V = V / size
+    _, s, Wt = np.linalg.svd(V[:, :first], full_matrices=False)
+    A = Wt[s > 1e-6 * s[0]].T / s[s > 1e-6 * s[0]]
+    U, more = V[:, :first] @ A, V[:, first:]
+    into = U.T @ more
+    _, s, Wt = np.linalg.svd(more - U @ into, full_matrices=False) if more.shape[1] else (None, np.zeros(0), np.zeros((0, 0)))
+    B = Wt[s > 0.05].T / s[s > 0.05]
+    return np.block([[A, -A @ into @ B], [np.zeros((more.shape[1], A.shape[1])), B]]) / size[:, None]
 
 
 def _build_potts_adjacency(dec: SpatialComplex, v_edge: np.ndarray | None = None) -> sp.csr_matrix:
@@ -1721,6 +1727,8 @@ class DomainModel:
         sd_k = sd_g[keep_sp]
         med_sd = float(np.median(sd_k[sd_k > 1e-8])) if np.any(sd_k > 1e-8) else 1.0
         w_g[keep_sp] = w_eb[keep_sp] / np.maximum(sd_g[keep_sp], 0.5 * med_sd)
+        self._w_even = np.where(keep_sp, 1.0 / np.maximum(sd_g, 0.5 * med_sd), 0.0)                # all genes equally noisy
+        self._var_even = var_g * self._w_even ** 2
         return mu, keep_sp, w_g
 
     def _project_weighted_svd(
@@ -1797,7 +1805,13 @@ class DomainModel:
 
         def _converged_hmt_svd(matmat_fn, rmatmat_fn, g_dim: int, n_dim: int, k_req: int):
             """Exact deterministic cell-side Block-Krylov SVD (zero RNG, row/col/seed invariant at all N)."""
-            ord_k = canonical_cell_order(dec.coords, getattr(dec, "sample_codes", None))
+            _at = getattr(self, "_active_tie", None)
+            if _at is not None:
+                if row_idx is not None and len(_at) > n_dim:
+                    _at = _at[row_idx]
+                elif len(_at) != n_dim:
+                    _at = None
+            ord_k = canonical_cell_order(dec.coords, getattr(dec, "sample_codes", None), tie_key=_at)
             return _block_krylov_svd(
                 matmat_fn, rmatmat_fn, n_dim, g_dim, k_req, ord_k, n_steps=8, extra=10
             )
@@ -2023,9 +2037,13 @@ class DomainModel:
             return Z_lin, V_r, z_rms, r_use, sample_mu_k
         return Z_lin, V_r, z_rms, r_use
 
-    def _make_cv_split(self, dec: SpatialComplex) -> np.ndarray:
+    def _make_cv_split(self, dec: SpatialComplex, tie_key: np.ndarray | None = None) -> np.ndarray:
         """Two halves of the cells: even or odd number of steps from the first cell of each piece of tissue (a checkerboard on a grid)."""
-        orders = [idx_s[canonical_cell_order(dec.coords[idx_s])] for idx_s in dec.sample_indices]
+        if tie_key is None:
+            _at = getattr(self, "_active_tie", None)
+            if _at is not None and len(_at) == dec.N:
+                tie_key = _at
+        orders = [idx_s[canonical_cell_order(dec.coords[idx_s], tie_key=None if tie_key is None else tie_key[idx_s])] for idx_s in dec.sample_indices]
         order = np.concatenate(orders)
         G = dec.G0.tocsr()
         piece = sp.csgraph.connected_components(G, directed=False)[1]
@@ -2204,7 +2222,8 @@ class DomainModel:
             g0Z_B = dec_B.G0 @ Z_B
             lag1_B = float(np.sum(Z_B * g0Z_B) / max(np.sum(Z_B ** 2), 1e-12))
             kme_w_B = float(max(0.0, 1.0 - lag1_B) ** 2)
-            rff_B = fit_kme_rff_lift(Z_B, seed=self.seed + seed_offset, order=canonical_cell_order(dec_B.coords))
+            _t_b = np.unique(np.round(Z_B, 8), axis=0, return_inverse=True)[1].ravel() if Z_B.shape[0] > 0 else None
+            rff_B = fit_kme_rff_lift(Z_B, seed=self.seed + seed_offset, order=canonical_cell_order(dec_B.coords, tie_key=_t_b))
             phi_B = rff_B["phi"]
             phi_mean_B = phi_B.mean(axis=0)
             # Compute phi_rms without allocating a full-width centered copy
@@ -2390,6 +2409,32 @@ class DomainModel:
                 return (acc[keep_sp] - _rmat_means(U_mat)) * w_k[:, None]
         return raw_mm, raw_rmm, sample_mu_k
 
+    @staticmethod
+    def _rows_in_parts(dec: SpatialComplex, X: np.ndarray | sp.spmatrix, mu: np.ndarray, keep_sp: np.ndarray, w: np.ndarray, sample_mu_k: np.ndarray | None):
+        """
+        Some cells over the kept genes, centred and weighted as in _weighted_products(), without making zeros of a sparse matrix numbers: a function that gives
+        S and L of the cells ix, and B, which together mean S - L @ B.
+        """
+        kept, model = np.flatnonzero(keep_sp), isinstance(X, _NullCenteredLog1pMatrix)
+        w, code = w[kept], np.zeros(dec.N, dtype=np.int64) if sample_mu_k is None else dec.sample_codes
+        B = (mu[None, kept] if sample_mu_k is None else sample_mu_k) * w
+        first, csr = len(B), X.S_csr if model else X.tocsr() if sp.issparse(X) else None
+        if model:
+            B = np.vstack([B, X.E_grid[:, kept] * w])
+
+        def rows(ix: np.ndarray) -> tuple[np.ndarray | sp.csr_matrix, np.ndarray]:
+            L = np.zeros((len(ix), len(B)))
+            L[np.arange(len(ix)), code[ix]] = 1.0
+            if model:
+                L[:, first:] = X.W_int[ix].toarray()
+            if csr is None:
+                full = isinstance(X, (_PoissonPearsonMatrix, _BinaryCloglogMatrix))
+                return (X.dense_col_chunk(0, X.shape[1], row_idx=ix)[:, kept] if full else np.asarray(X[np.ix_(ix, kept)], dtype=np.float64)) * w, L
+            S = csr[ix] if len(kept) == csr.shape[1] else csr[ix][:, kept]
+            return sp.csr_matrix((S.data * w[S.indices], S.indices, S.indptr), shape=S.shape), L
+
+        return rows, B
+
     def _project_smooth_first_svd(
         self,
         dec: SpatialComplex,
@@ -2404,7 +2449,7 @@ class DomainModel:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, tuple[np.ndarray, np.ndarray]]:
         """
         Matrix-free Smooth-First Block-Krylov SVD of R_lam(X_w): the spatially coherent domain programs, which of all they are, the sample
-        means, and all programs that were looked at, V, with the cell scores that made them, A: V = X_w^T R_lam^T A.
+        means, and all programs that were looked at, V, with the cell scores that made them, A: V = X_w^T A.
         """
         N = dec.N
         G_sp = int(np.sum(keep_sp))
@@ -2445,7 +2490,8 @@ class DomainModel:
                 keep_m = np.array([int(np.argmax(z_moran))], dtype=np.int64)
         else:
             keep_m = np.arange(r_cap)
-        return V_cand[:, keep_m].copy(), keep_m, sample_mu_k, (Vt_sf.T, U_sf / np.maximum(s_sf, 1e-12))
+        A = dec.M_diag[:, None] * dec.solve_resolvent(U_sf / np.maximum(s_sf, 1e-12) / np.maximum(dec.M_diag, 1e-12)[:, None], lam=lam_smooth)
+        return V_cand[:, keep_m].copy(), keep_m, sample_mu_k, (Vt_sf.T, A)
 
     def _held_out_projections(
         self,
@@ -2454,7 +2500,6 @@ class DomainModel:
         mu: np.ndarray,
         keep_sp: np.ndarray,
         w_g: np.ndarray,
-        lam_smooth: float,
         V: np.ndarray,
         A: np.ndarray,
         order: np.ndarray,
@@ -2462,15 +2507,15 @@ class DomainModel:
         X_csc: sp.csc_matrix | None = None,
         X_csr: sp.csr_matrix | None = None,
         n_folds: int = 8,
+        programs=lambda R, out: R,
     ) -> np.ndarray:
         """
-        Every cell on the smooth programs as they are without the cells of its own fold.
+        Every cell on the programs as they are without the cells of its own fold.
 
-        The programs are sums over cells, V = X_w^T C with C = R_lam^T A, so what a fold put into them can be taken out exactly. With thousands of
+        The programs are made of sums over cells, V = X_w^T A, so what a fold put into them can be taken out exactly. With thousands of
         genes directions of pure noise look smooth on the very cells they were learned from; on the others they do not. Every handful of
         neighbours is dealt out over all folds at random, the same way in every piece, so that copies of a tissue fall apart alike.
         """
-        C = dec.M_diag[:, None] * dec.solve_resolvent(A / np.maximum(dec.M_diag, 1e-12)[:, None], lam=lam_smooth)
         piece = sp.csgraph.connected_components(dec.G0, directed=False)[1]
         piece[np.bincount(piece)[piece] < n_folds] = -1                    # crumbs of tissue share their folds
         o, group, place = compact_groups(dec.coords, piece, order, n_folds)
@@ -2483,7 +2528,7 @@ class DomainModel:
             rows = np.flatnonzero(fold == f)
             if len(rows):
                 Z[rows] = self._project_rows_linear(
-                    X, rows, keep_sp, w_g, V - raw_rmm(np.where((fold == f)[:, None], C, 0.0)), mu, 1.0, dec.n_samples,
+                    X, rows, keep_sp, w_g, programs(V - raw_rmm(np.where((fold == f)[:, None], A, 0.0)), fold == f), mu, 1.0, dec.n_samples,
                     dec.sample_codes[rows] if dec.n_samples > 1 else None, origin, X_csr=X_csr,
                 )
         return Z
@@ -2504,10 +2549,45 @@ class DomainModel:
         u = smooth(lam=lam_star)
         if dec.E == 0:
             return u, np.ones(0, dtype=np.float64), u.copy()
-        # O(N) Anisotropic Structure-Tensor Steered Resolvent
+        w = self._along_structures(dec, u, lam_star, order)
+        return u, w, smooth(lam=self._along_ratio * lam_star, w_override=w)
+
+    def _along_structures(self, dec: SpatialComplex, u: np.ndarray, lam_star: float, order: np.ndarray) -> np.ndarray:
+        """What every edge conducts: little across the borders and the layers that show in the smoothed programs u."""
         along = _structure_tensor_and_m2(dec, u, max(2.5 * dec.h0, 1.5 * lam_star), order, compute_m2=False)[0]
-        w = dec.star1 * np.maximum(along * (self._compute_charbonnier_edges(dec, u) ** 2), 1e-2)
-        return u, w, smooth(lam=2.5 * lam_star, w_override=w)
+        return dec.star1 * np.maximum(along * (self._compute_charbonnier_edges(dec, u) ** 2), 1e-2)
+
+    def _select_along_ratio(
+        self, dec: SpatialComplex, Z: np.ndarray, s_exp: np.ndarray | None, lam_star: float, order: np.ndarray, fold_A: np.ndarray
+    ) -> float:
+        """
+        How far to smooth along the structures, in units of lam_star: the length at which one half of the cells (fold_A) is predicted best from the other half,
+        which also shows the structures. Uphill on a ladder of sqrt(2), then the top of the parabola through the best three steps.
+        """
+        if dec.E == 0 or fold_A.all() or not fold_A.any():
+            return 1.0
+        s = np.ones(dec.N) if s_exp is None else s_exp
+        seen, s_A, Z_A = np.where(fold_A, 0.0, s)[:, None], s[fold_A, None], Z[fold_A]
+
+        def smooth(**kw) -> np.ndarray:
+            R = dec.solve_resolvent(np.hstack([seen * Z, seen]), **kw)
+            return R[:, :-1] / np.maximum(R[:, -1:], 1e-3)
+
+        w, error = self._along_structures(dec, smooth(lam=lam_star), lam_star, order), {}
+
+        def err(step: int) -> float:
+            if step not in error:
+                error[step] = float(np.sum((s_A * (Z_A - smooth(lam=2.0 ** (0.5 * step) * lam_star, w_override=w)[fold_A])) ** 2))
+            return error[step]
+
+        best = 0
+        for way in (1, -1):
+            while abs(best) < 12 and err(best + way) < err(best):
+                best += way
+            if best:
+                break
+        down, up = err(best - 1) - err(best), err(best + 1) - err(best)
+        return float(2.0 ** (0.5 * (best + (0.5 * (down - up) / (down + up) if down + up > 0.0 else 0.0))))
 
     def _learn_coordinates(self, dec: SpatialComplex, u: np.ndarray, lam_star: float, order: np.ndarray) -> None:
         """Origin and scale of the smoothed programs, and the directions in which they change along one direction of the tissue only."""
@@ -2517,7 +2597,7 @@ class DomainModel:
         self._lmax_m2, self._w_t, self._ztn_mean, self._ztn_rms = lmax, 0.0, np.zeros(0, dtype=np.float64), 1.0
         if self._t_m2.shape[1] > 0:
             Z, self._ztn_mean, self._ztn_rms = _norm_center_rows(P @ self._t_m2)
-            self._w_t = 1.5 * float(np.sqrt(max(lmax, 0.0) / max(1.0 + (1.0 - lmax), 1e-6)))
+            self._w_t = float(np.sqrt(max(lmax, 0.0) / max(2.0 - lmax, 1e-6)))
             P = np.hstack([P, self._w_t * Z])
         _, self._f_clust_mean, self._f_clust_rms = _norm_center_rows(P)
 
@@ -2554,19 +2634,65 @@ class DomainModel:
         crit = med + 4.0 * max(q75 - med, 1e-12)
         return (1.0 / np.sqrt(1.0 + np.maximum(0.0, j2 / crit - 1.0))).astype(np.float64)
 
+    @staticmethod
+    def _content_tie_key(X: np.ndarray | sp.spmatrix, row_tie: np.ndarray) -> np.ndarray:
+        """Gene-order-invariant expression tie key breaking coincident-coordinate ties for counts and binary 0/1 data."""
+        if X.shape[1] == 0:
+            return np.unique(row_tie, return_inverse=True)[1].ravel()
+        g_tot = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
+        key = np.column_stack([
+            row_tie,
+            np.round(np.asarray(X @ np.log1p(np.abs(g_tot)), dtype=np.float64).ravel(), 8),
+            np.round(np.asarray(X @ np.sqrt(np.abs(g_tot) + 1.0), dtype=np.float64).ravel(), 8),
+        ])
+        return np.unique(key, axis=0, return_inverse=True)[1].ravel()
+
+    @staticmethod
+    def _has_duplicate_places(dec: SpatialComplex, order: np.ndarray) -> bool:
+        if dec.N <= 1:
+            return False
+        same_c = np.all(dec.coords[order[1:]] == dec.coords[order[:-1]], axis=1)
+        if dec.n_samples > 1:
+            same_c = same_c & (dec.sample_codes[order[1:]] == dec.sample_codes[order[:-1]])
+        return bool(np.any(same_c))
+
     def fit(
         self,
         dec: SpatialComplex,
         X: np.ndarray | sp.spmatrix,
         n_domains: int | None = None,
         _allow_count_model: bool = True,
+        _canonicalized: bool = False,
     ) -> DomainResult:
         N = dec.N
         row_tie = np.asarray(X.sum(axis=1), dtype=np.float64).ravel()
-        _g_tot = np.asarray(X.sum(axis=0), dtype=np.float64).ravel()
-        _tie_key = np.column_stack([row_tie, np.asarray(X @ _g_tot, dtype=np.float64).ravel()])
-        _tie = np.unique(_tie_key, axis=0, return_inverse=True)[1].ravel()
+        _tie = self._content_tie_key(X, row_tie)
         cell_order = canonical_cell_order(dec.coords, dec.sample_codes, tie_key=_tie)
+        if (not _canonicalized) and self._has_duplicate_places(dec, cell_order) and not np.array_equal(cell_order, np.arange(N)):
+            # Canonicalize complex & expression order once when coincident coordinates exist so edges/solves are row-order exact.
+            inv_c = np.empty(N, dtype=np.int64)
+            inv_c[cell_order] = np.arange(N)
+            dec_ord = dec.taken_in(cell_order)
+            X_ord = X[cell_order] if sp.issparse(X) else np.asarray(X)[cell_order]
+            res = self.fit(dec_ord, X_ord, n_domains=n_domains, _allow_count_model=_allow_count_model, _canonicalized=True)
+            res.domains = res.domains[inv_c]
+            res.embedding_h1 = res.embedding_h1[inv_c]
+            res.embedding_bv = res.embedding_bv[inv_c]
+            res.niche_score = res.niche_score[inv_c]
+            if dec.E > 0 and len(res.edge_integrity) == dec.E:
+                ends = np.sort(inv_c[dec.edges], axis=1)
+                o_e = np.lexsort((ends[:, 1], ends[:, 0]))
+                inv_e = np.empty(dec.E, dtype=np.int64)
+                inv_e[o_e] = np.arange(dec.E)
+                res.edge_integrity = res.edge_integrity[inv_e]
+            if getattr(self, "fine", None) is not None and getattr(self.fine, "found", None):
+                for item in self.fine.found:
+                    if "cells" in item:
+                        item["cells"] = np.sort(cell_order[item["cells"]])
+            if getattr(self, "hot_", None) and self.hot_.get("places"):
+                self.hot_["places"] = [int(cell_order[p]) for p in self.hot_["places"]]
+            return res
+        self._active_tie = _tie
 
         use_count_model = bool(_allow_count_model and is_raw_integer_counts(X))
         use_binary_model = bool(_allow_count_model and (not use_count_model) and is_binary_count_matrix(X))
@@ -2626,6 +2752,7 @@ class DomainModel:
             X_csc = X.tocsc() if (is_sp and dec.N <= 5_000) else None
 
         mu, keep_sp, w_g = self._compute_spatial_gene_weights(dec, X_work, X_csc=X_csc)
+        w_even, var_even = self._w_even, self._var_even
         Z_lin, V_r, z_rms, r_use = self._project_weighted_svd(dec, X_work, mu, keep_sp, w_g, X_csc=X_csc)
 
         g0Z = dec.G0 @ Z_lin
@@ -2677,6 +2804,12 @@ class DomainModel:
 
         empty_fit = (row_tie <= 0.0) if use_count_model else np.zeros(N, dtype=bool)
         s_exp = X_work.u_row / np.sqrt(max(float(X_work.L_bar_global), 1e-12)) if use_count_model else None
+
+        # The domains are learned from every cell as programs see it that it had no part in; then every cell is given to one as transform() does it.
+        Z_free = self._held_out_projections(
+            dec, X_work, mu, keep_sp, w_g, V_all, A_all, cell_order, sample_mu_sf, X_csc=X_csc, X_csr=X_csr
+        )
+        self._along_ratio = self._select_along_ratio(dec, Z_free[:, picked], s_exp, lam_star, cell_order, fold_A)
         u_h1_rate, w_aniso, u_bv_rate = self._fields(dec, Z_sf, s_exp, lam_star, cell_order)
 
         self._u_rate_rms = float(np.sqrt(np.mean(np.sum(u_bv_rate * u_bv_rate, axis=1)))) + 1e-12
@@ -2686,10 +2819,6 @@ class DomainModel:
             emb_h1[empty_fit] = 0.0
             emb_bv[empty_fit] = 0.0
 
-        # The domains are learned from every cell as programs see it that it had no part in; then every cell is given to one as transform() does it.
-        Z_free = self._held_out_projections(
-            dec, X_work, mu, keep_sp, w_g, lam_star, V_all, A_all, cell_order, sample_mu_sf, X_csc=X_csc, X_csr=X_csr
-        )
         u_free = self._fields(dec, Z_free[:, picked], s_exp, lam_star, cell_order)[2]
         self._learn_coordinates(dec, u_free, lam_star, cell_order)
         F_free, *shown = self._coordinates(u_free)
@@ -2744,7 +2873,7 @@ class DomainModel:
                             return F.copy()
                         full = np.zeros((N, F.shape[1] + 1))
                         full[cells] = np.hstack([F, np.ones((len(cells), 1))]) * here[cells, None]
-                        R = dec.solve_resolvent(full, **(kw or {"lam": 2.5 * lam_star, "w_override": w_aniso}))[cells]
+                        R = dec.solve_resolvent(full, **(kw or {"lam": self._along_ratio * lam_star, "w_override": w_aniso}))[cells]
                         return R[:, :-1] / np.maximum(R[:, -1:], 1e-3)
 
                     place = np.full(N, -1, dtype=np.int64)
@@ -2770,25 +2899,52 @@ class DomainModel:
 
         # Thin layers, small niches and sharp borders, judged on the unsmoothed cells. With a given number of domains a small structure has to be
         # worth more than one of them and replaces it. Otherwise it is one more domain, if the tissue without it is made of flat domains.
-        def refine(z: np.ndarray, add: bool) -> tuple[np.ndarray, int]:
-            self._dom_ids, z = np.unique(z, return_inverse=True)
-            k = len(self._dom_ids)
-            self.fine, self.V_fine, self._depth_law = FineStep(), V_sf, None
-            if k < 2 or dec.E == 0:
-                return z, k
+        def programs_for(z: np.ndarray) -> tuple:
+            """All programs a small structure in the domains z can show in, and every cell on them: as it is, and as programs see it that it had no part in."""
+            self._depth_law = None
             if use_count_model or use_binary_model:
                 self._depth_law = depth_law(Z_sf[cell_order], row_tie[cell_order], z[cell_order])
             even, s_fine = depth_scales(self._depth_law, row_tie)
-            raw_mm, raw_rmm, _ = self._weighted_products(dec, X_work, mu, keep_sp, w_g, X_csc=X_csc, X_csr=X_csr)
-            V_loc = local_programs(
-                lambda V: even[:, None] * raw_mm(V), lambda U: raw_rmm(even[:, None] * U), len(V_sf), dec.G0, s_fine, z, dec.sample_codes, cell_order,
+            put = lambda A: even[:, None] * A  # noqa: E731
+            mm, rmm, _ = self._weighted_products(dec, X_work, mu, keep_sp, w_g, X_csc=X_csc, X_csr=X_csr)
+            _, rmm_even, means = self._weighted_products(dec, X_work, mu, keep_sp, w_even, X_csc=X_csc, X_csr=X_csr)
+            held_out = lambda w, V, A, **kw: self._held_out_projections(  # noqa: E731
+                dec, X_work, mu, keep_sp, w, V, put(A), cell_order, sample_mu_sf, X_csc=X_csc, X_csr=X_csr, **kw
             )
-            self.V_fine = _extend_basis(V_sf @ contrasts(even[:, None] * Z_sf, s_fine, z), V_loc)
-            Z_fine = even[:, None] * self._project_rows_linear(
-                X_work, np.arange(N, dtype=np.int64), keep_sp, w_g, self.V_fine, mu, 1.0, dec.n_samples,
+            # What tells the domains apart, what neighbours share beyond that, and what only a few cells have (in the units of w_even)
+            tell = contrasts(put(Z_sf)[cell_order], s_fine[cell_order], z[cell_order])
+            V_loc, A_loc = local_programs(lambda V: put(mm(V)), lambda A: rmm(put(A)), len(V_sf), dec.G0, s_fine, z, dec.sample_codes, cell_order)
+            V, free = (w_g / np.maximum(w_even, 1e-300))[keep_sp, None] * np.hstack([V_sf @ tell, V_loc]), [Z_free[:, picked] @ tell]
+            if V_loc.shape[1]:
+                free.append(held_out(w_g, V_loc, A_loc))
+            A_hot, programs, self.hot_ = hot_programs(
+                *self._rows_in_parts(dec, X_work, mu, keep_sp, w_even, means), var_even[keep_sp], even, lambda A: rmm_even(put(A)),
+                V @ _common_basis(V, tell.shape[1]), dec.G0, dec.coords, s_fine, z, dec.sample_codes, cell_order,
+            )
+            if A_hot.shape[1]:
+                sums = rmm_even(put(A_hot))
+                V = np.hstack([V, programs(sums)])
+                free.append(held_out(w_even, sums, A_hot, programs=programs))
+            B = _common_basis(V, tell.shape[1])
+            self.V_fine = w_even[keep_sp, None] * (V @ B)
+            Z_fine = self._project_rows_linear(
+                X_work, np.arange(N, dtype=np.int64), keep_sp, np.ones(X.shape[1]), self.V_fine, mu, 1.0, dec.n_samples,
                 dec.sample_codes if dec.n_samples > 1 else None, sample_mu_sf, X_csr=X_csr,
             )
-            return self.fine.fit(Z_fine, s_fine, W_potts, z, k, dec.sample_codes, cell_order, add=add)
+            return put(Z_fine), put(np.hstack(free) @ B), s_fine
+
+        seen_in: list = []
+
+        def refine(z: np.ndarray, add: bool) -> tuple[np.ndarray, int]:
+            self._dom_ids, z = np.unique(z, return_inverse=True)
+            k = len(self._dom_ids)
+            self.fine = FineStep()
+            if k < 2 or dec.E == 0:
+                self.V_fine, self._depth_law = w_g[keep_sp, None] * V_sf, None
+                return z, k
+            if not (seen_in and np.array_equal(seen_in[0], z)):
+                seen_in[:] = z, programs_for(z)
+            return self.fine.fit(*seen_in[1], W_potts, z, k, dec.sample_codes, cell_order, add=add)
 
         automatic = n_domains is None and self.count_info_ is not None
         first = domains
@@ -2798,14 +2954,17 @@ class DomainModel:
         if automatic and small:
             k_rest, rest = count(np.setdiff1d(np.arange(N), np.concatenate(small)))
             self.count_info_["rest"] = rest
-            if not rest["flat"]:
-                domains, k_best = refine(first, add=False)
+            if not rest["exact"]:
+                # On a graded residual, excising a small niche cannot reduce true whole-tissue resolution; only adopt k_rest if it exposes an additional layer.
+                pre_dom = cut(k_rest) if k_rest > len(np.unique(first)) else first
+                domains, k_best = refine(pre_dom, add=False)
+                gmm = self.gmm
             elif k_rest != len(np.unique(first)):
                 pre_dom = cut(k_rest)
                 domains, k_best = refine(pre_dom, add=True)
                 gmm = self.gmm
 
-        # Post-refine per-component spatial null gate across ALL samples (single- and multi-sample):
+        # Unified post-refine per-component spatial null gate across ALL samples (single- and multi-sample):
         # acts strictly on disconnected components that had 1 label before refine(), preventing fine
         # refinement from splitting detached structureless tissue while never erasing multi-domain torn pieces.
         k_raw = k_best
@@ -2815,7 +2974,7 @@ class DomainModel:
         )
 
         # Numbers by size, largest first; equal sizes by the place of their first cell. They do not depend on the order of the input.
-        # Any domain emptied by the post-refine gate maps to the surviving replacement rank so labels stay in 0..k_best-1 even for N=1 transform().
+        # Any domain emptied by the post-refine gate maps to its surviving replacement rank so labels stay in 0..k_best-1 even for N=1 transform().
         counts = np.bincount(domains, minlength=k_raw)
         live = np.flatnonzero(counts > 0)
         first_pos = np.full(len(live), N, dtype=np.int64)
@@ -2877,12 +3036,12 @@ class DomainModel:
         scale_div: float,
         dec_new: SpatialComplex | None = None,
         origin: np.ndarray | None = None,
+        weighted: bool = False,
     ) -> np.ndarray:
-        """Project on a basis of the fit. With dec_new every section is centred on its own mean, except that sections of the
-        fit keep their level relative to `origin` when one is given."""
+        """Project on a basis of the fit, times the gene weights unless it is `weighted` already. With dec_new every section is centred on its own
+        mean, except that sections of the fit keep their level relative to `origin` when one is given."""
         mu_k = self.mu[self.keep_sp]
-        w_k = self.w_g[self.keep_sp]
-        WV = w_k[:, None] * V_basis
+        WV = V_basis if weighted else self.w_g[self.keep_sp, None] * V_basis
         bpg_fit = getattr(self, "_binary_model_pg", None)
         bag_fit = getattr(self, "_binary_model_ag", None)
         bbg_fit = getattr(self, "_binary_model_bg", None)
@@ -2948,7 +3107,7 @@ class DomainModel:
             Xk = X_new.tocsc()[:, self.keep_sp]
             return (np.asarray(Xk @ WV, dtype=np.float64) - (mu_k @ WV)[None, :]) / scale_div
         Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
-        return (((Xk - mu_k[None, :]) * w_k[None, :]) @ V_basis) / scale_div
+        return ((Xk - mu_k[None, :]) @ WV) / scale_div
 
     def _sections_of_fit(self, dec_new: SpatialComplex) -> np.ndarray:
         """Which section of a joint fit every new section is, by name; -1 for a section the fit has not seen."""
@@ -2984,7 +3143,7 @@ class DomainModel:
                     dec_cc = SpatialComplex(dec.coords[idx_cc], device=dec.device, seed=self.seed)
                     if dec_cc.E == 0:
                         continue
-                    fold_cc = self._make_cv_split(dec_cc)
+                    fold_cc = self._make_cv_split(dec_cc, tie_key=None if getattr(self, '_active_tie', None) is None or len(self._active_tie) != dec.N else self._active_tie[idx_cc])
                     X_cc_raw = X_row_src[idx_cc]
                     if use_count_model:
                         X_cc_gate = _PoissonPearsonMatrix(X_cc_raw, dec_cc.sample_indices)
@@ -3020,12 +3179,16 @@ class DomainModel:
                 X_row_src = X_raw.tocsr() if sp.issparse(X_raw) else np.asarray(X_raw)
                 for c_id in range(n_cc_g):
                     idx_cc = np.flatnonzero(cc_g == c_id)
-                    if len(idx_cc) < 32 or len(np.unique(pre_c[idx_cc])) > 1 or len(np.unique(dom_c[idx_cc])) <= 1:
+                    if len(idx_cc) < 32:
+                        continue
+                    n_pre_u = int(len(np.unique(pre_c[idx_cc])))
+                    n_post_u = int(len(np.unique(dom_c[idx_cc])))
+                    if n_post_u <= n_pre_u or n_post_u <= 1:
                         continue
                     dec_cc = SpatialComplex(dec.coords[idx_cc], device=dec.device, seed=self.seed)
                     if dec_cc.E == 0:
                         continue
-                    fold_cc = self._make_cv_split(dec_cc)
+                    fold_cc = self._make_cv_split(dec_cc, tie_key=None if getattr(self, '_active_tie', None) is None or len(self._active_tie) != dec.N else self._active_tie[idx_cc])
                     X_cc_raw = X_row_src[idx_cc]
                     if use_count_model:
                         X_cc_gate = _PoissonPearsonMatrix(X_cc_raw, dec_cc.sample_indices)
@@ -3040,25 +3203,13 @@ class DomainModel:
                         X_csc=None, X_csr=None,
                     )
                     if p_cc >= _NULL_ALPHA:
-                        dom_c[idx_cc] = int(np.bincount(dom_c[idx_cc]).argmax())
+                        if n_pre_u <= 1:
+                            dom_c[idx_cc] = int(np.bincount(dom_c[idx_cc]).argmax())
+                        else:
+                            maj = int(np.bincount(dom_c[idx_cc]).argmax())
+                            pre_m = self._from_component(pre_c[idx_cc], lambda: maj)
+                            dom_c[idx_cc] = np.where(pre_m < len(np.bincount(dom_c)), pre_m, maj)
         return dom_c
-
-    def _final_domains_raw(
-        self,
-        domains: np.ndarray,
-        X_new: np.ndarray | sp.spmatrix,
-        dec_center: SpatialComplex | None,
-        W: sp.csr_matrix | None = None,
-        order: np.ndarray | None = None,
-    ) -> np.ndarray:
-        """Unnumbered domains produced by the fine step before canonical numbering."""
-        if self.fine.T is None:
-            return self._from_component(domains, lambda: 0)
-        even, s = depth_scales(self._depth_law, np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel())
-        Z = even[:, None] * self._project_with_basis(X_new, self.V_fine, 1.0, dec_new=dec_center, origin=self._section_origin)
-        if W is None:
-            return self.fine.nearest(Z, s)
-        return self.fine.apply(Z, s, W, self._from_component(domains, lambda: self.fine.nearest(Z, s, first=True)), order)
 
     def _final_domains(
         self,
@@ -3067,9 +3218,16 @@ class DomainModel:
         dec_center: SpatialComplex | None,
         W: sp.csr_matrix | None = None,
         order: np.ndarray | None = None,
+        gate=lambda domains: domains,
     ) -> np.ndarray:
-        """From components of the mixture to the domains of fit(): same steps on the unsmoothed cells, same numbers."""
-        return self._number[self._final_domains_raw(domains, X_new, dec_center, W, order)]
+        """From components of the mixture to the domains of fit(): same steps on the unsmoothed cells, the same gate for detached pieces, same numbers."""
+        if self.fine.last is None:
+            return self._number[gate(self._from_component(domains, lambda: 0))]
+        even, s = depth_scales(self._depth_law, np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel())
+        Z = even[:, None] * self._project_with_basis(X_new, self.V_fine, 1.0, dec_new=dec_center, origin=self._section_origin, weighted=True)
+        if W is None:
+            return self._number[self.fine.nearest(Z, s)]
+        return self._number[gate(self.fine.apply(Z, s, W, self._from_component(domains, lambda: self.fine.nearest(Z, s, first=True)), order))]
 
     def _from_component(self, components: np.ndarray, otherwise) -> np.ndarray:
         """Domain that fit() started from for every component of the mixture; otherwise() for components that held no cell in fit()."""
@@ -3083,8 +3241,28 @@ class DomainModel:
         dec_new: SpatialComplex | None,
         X_new: np.ndarray | sp.spmatrix,
         center_samples: bool = False,
+        _canonicalized: bool = False,
     ) -> DomainResult:
         """Exact zero-drift out-of-sample projection onto an unseen 2D or 3D tissue slide (any N_new >= 1)."""
+        if (not _canonicalized) and dec_new is not None and dec_new.N > 1:
+            _rt_n = np.asarray(X_new.sum(axis=1), dtype=np.float64).ravel()
+            _ord_n = canonical_cell_order(dec_new.coords, dec_new.sample_codes, tie_key=self._content_tie_key(X_new, _rt_n))
+            if self._has_duplicate_places(dec_new, _ord_n) and not np.array_equal(_ord_n, np.arange(dec_new.N)):
+                inv_n = np.empty(dec_new.N, dtype=np.int64)
+                inv_n[_ord_n] = np.arange(dec_new.N)
+                X_ord_n = X_new[_ord_n] if sp.issparse(X_new) else np.asarray(X_new)[_ord_n]
+                res_n = self.transform(dec_new.taken_in(_ord_n), X_ord_n, center_samples=center_samples, _canonicalized=True)
+                res_n.domains = res_n.domains[inv_n]
+                res_n.embedding_h1 = res_n.embedding_h1[inv_n]
+                res_n.embedding_bv = res_n.embedding_bv[inv_n]
+                res_n.niche_score = res_n.niche_score[inv_n]
+                if dec_new.E > 0 and len(res_n.edge_integrity) == dec_new.E:
+                    ends = np.sort(inv_n[dec_new.edges], axis=1)
+                    o_e = np.lexsort((ends[:, 1], ends[:, 0]))
+                    inv_e = np.empty(dec_new.E, dtype=np.int64)
+                    inv_e[o_e] = np.arange(dec_new.E)
+                    res_n.edge_integrity = res_n.edge_integrity[inv_e]
+                return res_n
         if not self.fitted:
             raise RuntimeError("DomainModel must be fitted before calling transform().")
         if X_new.shape[1] != len(self.mu):
@@ -3136,40 +3314,42 @@ class DomainModel:
                 lam_ratio=self.lam_ratio,
             )
 
-        _g_tot_n = np.asarray(X_new.sum(axis=0), dtype=np.float64).ravel()
-        _tie_key_n = np.column_stack([lib_raw_n, np.asarray(X_new @ _g_tot_n, dtype=np.float64).ravel()])
-        _tie_n = np.unique(_tie_key_n, axis=0, return_inverse=True)[1].ravel()
+        _tie_n = self._content_tie_key(X_new, lib_raw_n)
         cell_order_n = canonical_cell_order(dec_new.coords, dec_new.sample_codes, tie_key=_tie_n)
-        lam_star = self.lam_ratio * dec_new.h0
-        niche_score = _niche_norm(dec_new, M_lift, max(2.0 * dec_new.h0, lam_star))
-        del M_lift
+        _prev_tie = getattr(self, "_active_tie", None)
+        self._active_tie = _tie_n
+        try:
+            lam_star = self.lam_ratio * dec_new.h0
+            niche_score = _niche_norm(dec_new, M_lift, max(2.0 * dec_new.h0, lam_star))
+            del M_lift
 
-        u_h1_rate_n, _, u_bv_rate_n = self._fields(dec_new, Z_sf, s_exp_n, lam_star, cell_order_n)
+            u_h1_rate_n, _, u_bv_rate_n = self._fields(dec_new, Z_sf, s_exp_n, lam_star, cell_order_n)
 
-        emb_h1_n = u_h1_rate_n.copy()
-        emb_bv_n = _hemisphere_lift(u_bv_rate_n, self._u_rate_rms)
-        if np.any(empty_n):
-            emb_h1_n[empty_n] = 0.0
-            emb_bv_n[empty_n] = 0.0
+            emb_h1_n = u_h1_rate_n.copy()
+            emb_bv_n = _hemisphere_lift(u_bv_rate_n, self._u_rate_rms)
+            if np.any(empty_n):
+                emb_h1_n[empty_n] = 0.0
+                emb_bv_n[empty_n] = 0.0
 
-        F_clust, *shown = self._coordinates(u_bv_rate_n)
-        v_edge, W_potts_new = self._neighbours(dec_new, *shown, lam_star, cell_order_n)
-        domains = self.gmm.predict_spatial(F_clust, W_potts_new).astype(np.int64)
-        use_binary_n = self._binary_model_pg is not None
-        if not self._fit_exact_k:
-            domains = self._apply_disconnected_component_gate(
-                dec_new, X_new, domains, use_count_model=use_count_model, use_binary_model=use_binary_n,
+            F_clust, *shown = self._coordinates(u_bv_rate_n)
+            v_edge, W_potts_new = self._neighbours(dec_new, *shown, lam_star, cell_order_n)
+            domains = self.gmm.predict_spatial(F_clust, W_potts_new).astype(np.int64)
+            use_binary_n = self._binary_model_pg is not None
+            if not self._fit_exact_k:
+                domains = self._apply_disconnected_component_gate(
+                    dec_new, X_new, domains, use_count_model=use_count_model, use_binary_model=use_binary_n,
+                )
+            pre_dom_n = domains
+            post_gate = lambda z: self._apply_post_refine_component_gate(  # noqa: E731
+                dec_new, X_new, pre_dom_n, z, use_count_model=use_count_model, use_binary_model=use_binary_n,
             )
-        pre_dom_n = domains
-        raw_dom = self._final_domains_raw(pre_dom_n, X_new, dec_center, W_potts_new, cell_order_n)
-        raw_dom = self._apply_post_refine_component_gate(
-            dec_new, X_new, pre_dom_n, raw_dom, use_count_model=use_count_model, use_binary_model=use_binary_n,
-        )
-        domains = self._number[raw_dom]
-        n_dom_out = self.n_domains if self._fit_exact_k else int(len(np.unique(domains)))
+            domains = self._final_domains(pre_dom_n, X_new, dec_center, W_potts_new, cell_order_n, post_gate)
+            n_dom_out = self.n_domains if self._fit_exact_k else int(len(np.unique(domains)))
 
-        g0Z = dec_new.G0 @ Z_lin
-        lag1_Z = float(np.sum(Z_lin * g0Z) / max(np.sum(Z_lin ** 2), 1e-12))
+            g0Z = dec_new.G0 @ Z_lin
+            lag1_Z = float(np.sum(Z_lin * g0Z) / max(np.sum(Z_lin ** 2), 1e-12))
+        finally:
+            self._active_tie = _prev_tie
         return DomainResult(
             domains=domains,
             embedding_bv=emb_bv_n,

@@ -4,26 +4,28 @@
 
 **Spatial Operator Learning for Signaling, Tissue Interfaces & Cellular Ecosystems**
 
-> **What's new in v0.13.0:**
+> **What's new in v0.14.0:**
 >
-> - **Solve-free pyramid SVGs (`svg.py`, `focal.py`, `arrays.py`):** Retires all 4 `svg.py` cliffs via walk cumulants, saddlepoint focal tests, and tile periodograms. Runs 150k × 5k SVGs in **180 s / 4.6 GiB** on 16 CPUs (150k × 300: **787 → 35 s**), cuts 1M × 60 FPs **42 → 2/50**, shuffled `151672` **251 → 0**, shallow `151508` **303 → 0**, and SVG seed flips **0.0%**.
-> - **Held-out projections & fine structures (`domains.py`, `fine.py`, `solver.py`):** Held-out `n_folds = 8` projections lift Open-15 fixed-K ARI **0.6360 → 0.6500** (`n_folds` 4..16 range 0.622–0.650; other 8 avg 0.6333) and DLPFC-7 auto-K **0.5123 → 0.5475** (|dK| **1.71 → 1.29**). `fine.py` restores 2-cell layers & 20–150-cell niches (**0.978–1.000** F1).
-> - **Megascale, Visium HD & 3D invariance:** Canonical XOR AMG coarsening cures Visium HD square-grid GPU OOMs (**98.9k in 0.42 GiB / 16 s**, **393.5k in 1.54 GiB / 57 s**, ARI 1.000); bounded-RAM domain moments cut sparse 1M × 5,000 (12 nnz/cell) CPU RSS **27.5 → 6.9 GiB** (2.3× faster); 3D 110k-cube shuffle hits **0 diffs**; >100k domains are **5-seed exact**.
+> - **Held-out smoothing & 4 retired cliffs:** Retires `lam_aniso`, `tensor_weight`, `READ_RANGE`, and `CLEAR` (**21 -> 18** open targets, `SLOPE` tracked open). Cuts `n_folds` scatter **2.3x**, lifts Open-15 fK **0.6500 -> 0.6519** (PAS **0.0196 -> 0.0172**; aK PAS 0.0123 -> 0.0156), cuts aK |dK| **1.60 -> 1.20**, lifts SDMBench-8 aK **0.660 -> 0.697**, and lifts multi-section **0.901 -> 0.991**.
+> - **Hidden niches & mixed-type domains (`scan.py`, `fine.py`):** Recovers 20-cell hidden niches in 8,100 cells (**0.019 -> 0.987** F1), cures mixed-cell-type domains (**0.295 -> 0.943** K = 4, **0.391 -> 0.946** K = 5, **0.797 -> 0.948** aK), hits **0.996–1.000** on all 12 small-structure configs (20-cell in 8.1k aK **0.342 -> 1.000**), and lifts 300k dense K = 20 **0.939 -> 0.972**.
+> - **Scale-invariant CCC & binary focal SVGs (`ccc.py`, `svg.py`):** Unit-RMS triplet scaling keeps CCC p-value drift **<= 5e-10** (**<= 2e-12** targeted) across 12 orders & unqueried 1e6 scaling, with **4/700** (0.57%) q-FPs on domain-marker nulls (matching v0.13.0). Binary focal SVGs use `DepthCurves` residuals (**21 -> 0 / 15,000** Poisson FPs; gamma-Poisson **78 -> 21 / 15,000**).
+> - **2D/3D scale invariance & concurrent fits (`geometry.py`, `solver.py`):** Scale-free Delaunay/Smoother cures 3D 1e-3 collapse (**0.011 -> 1.000** ARI), prunes FP64 ghost edges, makes `taken_in()` CSR order bit-identical on row shuffles, and yields identical domain labels across concurrent fits (48/48 exact).
+> - **Honest tradeoffs vs. v0.13.0:** Auto-K DLPFC-7 drops **0.548 -> 0.495** (flat real layers 7/30 vs. 18/30), non-cortex Visium PAS rises on prostate/ovarian/posterior brain (tracked for v0.15.0), duplicated-slide |dK| rises **0.13 -> 0.47**, 5 two-sample detached slides exceed 1% stray cells, small-piece K = 4 has 1/180 `transform` drift, and scale walls rise ~15–30%.
 
 https://github.com/user-attachments/assets/cd3b07a4-be65-427e-be07-d0072885326e
 
 *SOLSTICE — The distance between two cells (4:33 explainer; [full 1080p60 master MP4](https://github.com/openevidence/solstice/releases/download/v0.4.0/SOLSTICE_explainer_1080p60.mp4)).*
 
-SOLSTICE (v0.13.0) is a unified spatial transcriptomics framework with **zero tuning knobs** (no dataset-specific user tuning). It runs natively on 2D, 3D, anisotropic serial-section 3D, and multi-sample cohorts using Discrete Exterior Calculus (DEC) operators on CPU or CUDA GPU.
+SOLSTICE (v0.14.0) is a unified spatial transcriptomics framework with **zero tuning knobs** (no dataset-specific user tuning). It runs natively on 2D, 3D, anisotropic serial-section 3D, and multi-sample cohorts using Discrete Exterior Calculus (DEC) operators on CPU or CUDA GPU.
 
-- **Multi-scale spatial domains:** Multinomial residuals with matched-place multi-section efficiency (`sections.py`) or binary `DepthCurves`, bounded-RAM held-out Smooth-First SVD (`n_folds = 8`), anisotropic BV smoothing, deterministic 5-start Potts EM, twin-calibrated auto-K (`resolution.py`), unsmoothed fine recovery (`fine.py`), and post-refinement null gating.
-- **Calibrated SVGs (zero RNG, solve-free):** Broad patterns measure the energy left after random walks of growing length over progressively coarser cell groups, judged by exact first three cumulants. Hot spots test the strongest short-walk peak by the exact saddlepoint law of depth-matched cell permutations; periodic patterns use tiled periodograms with exact tile covariance.
-- **Automatic count resolution & validation:** Reads raw counts from `X`, `layers["counts"]`, `raw.X`, binary `{0, 1}` matrices, or dtype-verified recovery of `log1p`/linear normalized counts. `transform_anndata()` accepts raw, recovered, and binary inputs silently, rejects negative/non-finite inputs, and warns on unrecoverable continuous inputs.
-- **Causal & specific CCC:** Full-N Parseval excess PSD variance guard, B = 3 disjoint composite Harville REML, dimensionless Laplace-smoothed receiver-off `U_lo`, `R_bar_pos * dom_diff` border control, canonical Gram SVD, and Cholesky/Block-CG leave-two-out precision (`spec_coloc_score`, `spec_coloc_p_val`, `spec_coloc_q_val`).
+- **Multi-scale spatial domains:** Multinomial residuals (`sections.py`) or binary `DepthCurves`, held-out Smooth-First SVD (`n_folds = 8`), held-out anisotropic BV smoothing, deterministic 5-start Potts EM, forest auto-K (`resolution.py`), 2-hop hidden-niche scanning (`scan.py`), mixture-aware refinement (`fine.py`), and null gating.
+- **Calibrated SVGs (deterministic seeded Haar-sign pyramid, 0.0% seed flips):** Broad patterns score multi-scale random walks by exact first three cumulants with deterministic seeded Haar signs (`seed + 303`). Hot spots use exact depth-matched saddlepoint laws; periodic patterns use tiled periodograms with exact tile covariance.
+- **Automatic count resolution & validation:** Reads raw counts from `X`, `layers["counts"]`, `raw.X`, binary {0, 1} matrices, or dtype-verified recovery of `log1p`/linear normalized counts. `transform_anndata()` accepts raw, recovered, and binary inputs silently, rejects negative/non-finite inputs, and warns on unrecoverable continuous inputs.
+- **Causal & specific CCC:** Unit-RMS triplet normalization with exact ANOVA `w_het`, full-N Parseval excess PSD variance guard, B = 3 disjoint composite Harville REML, dimensionless Laplace-smoothed receiver-off `U_lo`, `R_bar_pos * dom_diff` border control, canonical Gram SVD, and Cholesky/Block-CG leave-two-out precision (`spec_coloc_score`, `spec_coloc_p_val`, `spec_coloc_q_val`).
 
 ## Visual Overview
 
-*(Plates below show v0.5.1 renders; Section B2 reports paired 5-seed v0.12.0 vs. v0.13.0 benchmarks while Sections A, B, C, and D carry v0.10.0 references.)*
+*(Plates below show v0.5.1 renders; Section B2 reports paired 5-seed v0.13.0 vs. v0.14.0 benchmarks while Sections A, B, C, and D carry v0.10.0 references.)*
 
 ### 1. Multi-Scale Spatial Domains, Non-Convex 2D/3D Geometry & 167,780-Cell Single-Cell Cancer TME
 
@@ -74,9 +76,11 @@ Outputs written into `adata`:
 
 ---
 
-## Benchmarks (v0.13.0)
+## Benchmarks (v0.14.0)
 
-Scanpy (CP10k → log1p → HVG 2,000 → PCA 50 → Leiden), Squidpy Moran's I, and LIANA CellPhoneDB run from installed packages; Banksy, SPARK-X, CellChat, and COMMOT follow published methods. Section B carries v0.10.0 GPU references; Section B2 reports freshly paired v0.12.0 vs. v0.13.0 open benchmarks.
+Scanpy (CP10k → log1p → HVG 2,000 → PCA 50 → Leiden), Squidpy Moran's I, and LIANA CellPhoneDB run from installed packages; Banksy, SPARK-X, CellChat, and COMMOT follow published methods.
+
+Sections A, B, C, and D carry v0.10.0 references (signaling rows in A/B/C were not re-measured under v0.14.0; v0.14.0 keeps v0.13.0's channel weights and passes fresh domain-marker and look-alike traps). Section B2 reports paired v0.13.0 vs. v0.14.0 open benchmarks.
 
 ### A. Multi-Physics Synthetic Ground-Truth Suite (T1–T9)
 
@@ -114,20 +118,22 @@ On Xenium Breast Cancer across 3 seeds, `CXCL12->CXCR4` hits **p = 0.0039–0.00
 | **Held-Out 4:** Visium Human Lymph Node (36,601 genes) | 4,035 | — | — | **K = 9 (PAS 0.1926 vs. 0.3006)**; **Decoys 0/20** (5/5, 0/27 q-flips; no pair reaches q < 0.05 in 27-pair family); raw-fit `CCL21` p **0.0051–0.0286** (v0.8.0: 0.0255–0.1463); CPU shuf 1.82×10⁻¹¹ | 24.4 s |
 | **Held-Out 5:** 10x Xenium Breast Cancer Rep1 (313 genes, K=10) | 167,780 | — | — | **313/313 SVGs** (128.2 s vs. 131.8 s in v0.8.0); **CCC (3 seeds): `CXCL12->CXCR4` p 0.0039–0.0084 (3/3); unrelated 10/240 (4.2%) p < 0.05, 1/240 q < 0.05; adj 2–3/4** | 128.17 s (SVGs) |
 
-### B2. 15-Dataset Open Benchmark (v0.13.0 vs. v0.12.0, v0.11.0 and Incumbents)
+### B2. 15-Dataset Open Benchmark (v0.14.0 vs. v0.13.0, v0.12.0 and Incumbents)
 
-Across 15 annotated open datasets (7 DLPFC Visium + 8 SDMBench imaging platforms, paired 5-seed L4 runs), SOLSTICE v0.13.0 lifts fixed-K mean ARI 0.6360 → **0.6500** (driven by held-out `n_folds = 8` projections; across `n_folds = 4..16` fixed-K ranges 0.6224–0.6500, other 8 values avg 0.6333; without `fine.py`, fixed-K is 0.6440 and auto-K is 0.6120).
+Across 15 annotated open datasets (7 DLPFC Visium + 8 SDMBench imaging platforms, 5-seed paired runs), SOLSTICE v0.14.0 holds fixed-K mean ARI at **0.6519** (vs. 0.6500; DLPFC-7 0.5421 → **0.5468**, fK PAS 0.0196 → **0.0172**, aK PAS 0.0123 → 0.0156) and cures `n_folds` sensitivity: across 4..16 folds, fixed-K averages **0.6458** (0.6413–0.6520, std 0.0038 vs. 0.0088; auto-K 0.595–0.606).
 
-On default auto-K, v0.13.0 lifts Open-15 mean ARI 0.6066 → **0.6075** (median 0.5922 → **0.5942**), lifts DLPFC-7 mean ARI 0.5123 → **0.5475** (+3.5 pp; median 0.5399 → **0.5433**) while cutting DLPFC-7 |dK| **1.71 → 1.29** (all 15/15 open slides take the graded `CLEAR` path; Open-15 |dK| holds at **1.60**; context: constant K = 6 scores 1.27).
+On default auto-K, v0.14.0 cuts Open-15 |dK| **1.60 → 1.20** and lifts SDMBench-8 mean ARI 0.6600 → **0.6971** (+3.7 pp; `bz5` **0.916**, `bz14` **0.901** exact K = 4), while DLPFC-7 auto-K shifts 0.5475 → 0.4948 (overall Open-15 auto-K 0.6075 → 0.6027; median 0.5942 → 0.5935).
 
 | Method | All-15 Median ARI (Mean) | DLPFC-7 Median ARI (Mean) | SDMBench-8 Median ARI (Mean) |
 | :--- | :---: | :---: | :---: |
-| **SOLSTICE 0.13.0 (fixed-K, 5-seed)** | **0.6472** (**0.6500**) | 0.5021 (0.5421) | **0.7309** (**0.7443**) |
-| **SOLSTICE 0.13.0 (auto-K, 5-seed)** | 0.5942 (**0.6075**) | 0.5433 (0.5475) | 0.6515 (0.6600) |
+| **SOLSTICE 0.14.0 (fixed-K, 5-seed)** | 0.6456 (**0.6519**) | 0.5306 (0.5468) | 0.6864 (0.7438) |
+| **SOLSTICE 0.14.0 (auto-K, 5-seed)** | 0.5935 (0.6027) | 0.4815 (0.4948) | 0.6349 (**0.6971**) |
+| SOLSTICE 0.13.0 (fixed-K, 5-seed) | **0.6472** (0.6500) | 0.5021 (0.5421) | 0.7309 (**0.7443**) |
+| SOLSTICE 0.13.0 (auto-K, 5-seed) | 0.5942 (**0.6075**) | 0.5433 (0.5475) | 0.6515 (0.6600) |
 | SOLSTICE 0.12.0 (fixed-K, 5-seed) | 0.5817 (0.6360) | **0.5321** (**0.5649**) | 0.6617 (0.6982) |
 | SOLSTICE 0.12.0 (auto-K, 5-seed) | 0.5922 (0.6066) | 0.5399 (0.5123) | 0.6547 (0.6891) |
 | SOLSTICE 0.11.0 (fixed-K, 5-seed) | 0.5817 (0.6365) | 0.5321 (0.5649) | 0.6617 (0.6991) |
-| SOLSTICE 0.11.0 (auto-K, 5-seed) | **0.6101** (0.6023) | 0.4773 (0.4962) | **0.6640** (**0.6952**) |
+| SOLSTICE 0.11.0 (auto-K, 5-seed) | **0.6101** (0.6023) | 0.4773 (0.4962) | 0.6640 (0.6952) |
 | SOLSTICE 0.10.0 (fixed-K, 5-seed) | 0.5765 (0.5853) | 0.5084 (0.4830) | 0.6864 (0.6748) |
 | SOLSTICE 0.10.0 (auto-K, 5-seed) | 0.5751 (0.5744) | 0.5390 (**0.5522**) | 0.6077 (0.5937) |
 | SOLSTICE 0.8.0 (auto-K) | 0.5598 (0.5663) | **0.5598** | 0.5994 |
@@ -139,10 +145,10 @@ On default auto-K, v0.13.0 lifts Open-15 mean ARI 0.6066 → **0.6075** (median 
 | Scanpy + Leiden (unscaled) | 0.1767 (0.1728) | 0.1805 | 0.1707 |
 | Scanpy + Leiden (scaled) | 0.1374 (0.1284) | 0.1221 | 0.1454 |
 
-- **SVG power, calibration & speed (`svg.py`, `focal.py`):** All 4 DLPFC slides rise in AUROC (0.897–0.997) & recall (+1.4–6.7 pp), **2.7× faster** (55.9 → 20.5 s). Power jumps (`disk80` 67 → **184**, 0/1 36 → **159**, `islet12` **200/200**); shuffled `151672` **251 → 0**, shallow `151508` **303 → 0**, uneven **0/0/0**, 1D **51 → 0 / 0 NaN**, 1M × 60 **42 → 2/50**, seed flips **0.0%**.
-- **Fine structures, detached nulls & torn tissue:** 2-cell layers & 20–150-cell niches hit **0.978–1.000 F1** (91-region **0.743**, `osmFISH` IC **0.662**). Repeated-place shuffles hold **0/320** diffs; auto-K shuffled copies stay **0/40** (1s/2s); fixed-K torn tissue rises **0.793–0.876 → 0.952–0.998** (**0/180** `transform()` drift); Open-15 3× rises **0.727 → 0.791**.
-- **Scale, Visium HD & 3D:** 150k × 300/2k/5k SVGs run in **35/91/180 s** on 16 CPUs (**3.6–4.6 GiB**, 0 FPs); 39.5k Slide-seqV2 drops **71.3 → 14.7 s**; sparse 1M × 5k (12 nnz/cell) CPU drops **27.5 → 6.9 GiB** (100 nnz: ~10 GiB; 371 nnz: ~23 GiB); Visium HD **98.9k/393.5k** run in **0.42/1.54 GiB** (ARI 1.000); 3D 110k-cube **0 diffs**; 150k **5-seed exact**.
-- **Honest v0.13.0 trades:** DLPFC-7 fK shifts 0.5649 → 0.5421, Img-8 aK 0.6891 → 0.6600, PAS 0.0121 → 0.0197 fK / 0.0091 → 0.0123 aK (thin/niche recovery), 7-look cortex 0.544 → 0.513, 3× joint 0.665 → 0.629 fK / 0.638 → 0.578 aK, GPU wall 131.7 → 170.0 s, and binary 0/1 fits run ~2× slower (`151508` 6k genes: 64 → 130 s fK, 87 → 211 s aK).
+- **Hidden niches, mixed-type domains & thin layers (`scan.py`, `fine.py`):** 20-cell hidden niches in 8,100 cells jump **0.019 → 0.987** F1; mixed-cell-type domains jump **0.295 → 0.943** (K = 4), **0.391 → 0.946** (K = 5, 5/5 niche F1 1.000), **0.797 → 0.948** (auto-K), and **0.422 → 0.944** (3× UMI); all 12 small-structure configs hit **0.996–1.000** (20-cell in 8.1k aK **0.342 → 1.000**).
+- **Cohorts, thinning & torn tissue:** Open-15 91-region F1 rises **0.743 → 0.750** (<250-cell **0.706 → 0.723**); multi-section 16/16 hits **0.991–1.000** (strong sd 0.5: **0.901 → 0.991**); joint cohorts rise **0.644 → 0.653** unthinned / **0.629 → 0.640** 3×-thinned; Open-15 3× agreement rises **0.771/0.783 → 0.792/0.792**; fixed-K torn tissue rises on 4/6 (1 equal, 1 down; **0.956–0.997**).
+- **Scale, 3D invariance & SVG parity:** 300k 20×-dense K = 20 rises **0.939 → 0.972** (2.0 GiB VRAM); Visium HD holds **1.000** ARI (**0.49/1.88 GiB**); 3D 1e-3 scale jumps **0.011 → 1.000** (50× non-aligned z-anisotropy **1.000**, 0 null FPs); sparse 1M × 5k (12 nnz/cell) CPU holds **1.000** ARI (**8.9 GiB**); SVG markers (0.897–0.996), 1D 0-NaN, and 30/30 CPU==GPU parity hold.
+- **Honest v0.14.0 trades:** Auto-K DLPFC-7 drops **0.548 → 0.495** (flat real layers 7/30 vs. 18/30), duplicated-slide |dK| rises **0.133 → 0.467**, 5 two-sample detached slides exceed 1% stray cells (vs. 3/90 half-slide splits in v0.13.0), small-piece K = 4 has 1/180 `transform` drift, `mob19k` & non-cortex Visium PAS rise, and scale walls rise ~15–30%.
 
 ### C. Smooth-GRF CCC Null Calibration (v0.10.0 / v0.9.0 vs. v0.8.0 & v0.7.3)
 
@@ -170,35 +176,35 @@ Across smooth Matérn-3/2 random fields (`G = 50`, auto-K), SOLSTICE's full-N ex
 
 ## Limitations & Tradeoffs
 
-- **Fine-structure & mixed-type domains:** `fine.py` cures 2-cell layers & 20–150-cell niches in 2k/40k tissues (0.978–1.000 F1; 20-cell in 8.1k: 0.565 / 0.342) while raising PAS (0.0121 → 0.0197 fK). Because it judges cells individually, a synthetic domain of purely mixed neighbor cell types drops F1 (0.928 → 0.295 at K = 4, 0.911 → 0.391 at K = 5, 0.928 → 0.797 aK).
-- **Auto-K niche rule & thinned cohorts:** Auto-K (`domains.py:2798`) adds a small structure only if the rest tests flat, else replaces a domain (never adds on the 15 open slides: synthetic-only). Under 3× thinning, 7-look cortex fK shifts 0.544 → 0.513 (`151672` all-thinned 0.610 → 0.570; one half-thinned draw 0.741 → 0.946) & 4 joint cohorts shift 0.665 → 0.629 fK / 0.638 → 0.578 aK.
-- **Orientation, torn tissue & detached nulls:** Rotating `151508` shifts 254–303/1,995 SVGs (rank corr 0.90 → 0.97) & fK ARI 0.765–0.881. Torn `20×49`@60 aK tracks UMI (0.105 vs **0.938** with `sample_key`; fK **0.956**). Auto-K shuffled copies stay 0/40, while fK splits 12/32 on `151676`/`bz9` draw 1 (1–3% pre-`refine` expands to 64–74% on `151676`, 1.0–1.6% on `bz9`).
-- **Depth nulls, compositional shifts & RAM density:** Across 9 depth laws (90 runs), counts hold 3/90 dom & 3/90 SVGs (4g); binary holds 6/90 dom & 0/90 SVGs. Equal-depth: 0/10 count, 1/10 binary; 1M × 60 compositional (10/60 doubled): 2/50 (>5% of calls); direct `find_svgs` on log data does not warn (`fit_anndata` does). 1M × 5k CPU RSS: 6.9 GiB at 12 nnz/cell (~10 at 100, ~23 at 371).
-- **Multi-section, `transform()` & CCC:** Many-section cohorts hit 1.000 ARI and 7/8 unequal-layer cohorts hit 0.993–1.000 (`strong` + sd 0.5: 0.941 → 0.932 fK). Reusing a section name in `transform(samples=...)` applies fitted chemistry; pass a new name for unseen batches. Multi-slide SVGs pool `dec.h0`; 1e-9 offsets exceed 1e-12 floor; collinear receptors & tiny scales remain CCC limits.
-- **API removals & open constants (21 tracked):** Probe-free SVGs remove `SVGResult.n_half`, `SVGResult.achieved_rel_se`, and their two `uns["solstice_meta"]` keys (`n_probes` accepted as a no-op). Retiring all 4 old `svg.py` cliffs while listing `n_folds = 8`, `NEIGHBOURS = 6.0`, `CLEAR = 3.0`, and the `32`-cell gate cliff keeps **21** open constant targets below.
+- **Auto-K cortex & flat layers:** Forest Ward gains cut Open-15 |dK| (1.60 → **1.20**) and lift SDMBench-8 auto-K (0.660 → **0.697**), but shift DLPFC-7 0.548 → 0.495 (overall 0.608 → 0.603), merge flat real layers more often (7/30 vs. 18/30; DLPFC 2/14 vs. 12/14), and raise duplicated-slide |dK| 0.133 → 0.467.
+- **Non-cortex smoothing & PAS:** Held-out single-spot smoothing lifts held-out count prediction on 3/3 non-cortex Visium slides but selects sub-spot lengths, raising PAS and K vs. v0.13.0: prostate fK 0.0115 → 0.1084 / aK 0.0076 → 0.0631 (K 5 → 9), ovarian 0.0260 → 0.0535 / 0.0032 → 0.0284 (K 3 → 6), posterior brain 0.0194 → 0.0745 / 0.0083 → 0.0799 (K 6 → 12), and `mob19k` 0.019 → 0.053.
+- **Detached copies & small-piece `transform()`:** Single-sample detached copies stay **0/40** auto-K (19/45 runs have 1–8 stray cells vs. 22/45). On `samples=`, 5 slides exceed 1% stray (baristaseq_s3 18/1,690, DLPFC 151670 47/3,498, DLPFC 151671 51/4,110, by3_1k 15/1,207, bz9 19/1,053; v0.13.0 split half a slide in 3/90 runs). Small-piece K = 4 has 1/180 `transform` drift.
+- **Orientation, thinned cohorts & composition-only tissues:** Rotating 151508 shifts 254–303/1,995 SVGs (rank corr 0.90 → 0.97). Under 3× thinning, Open-15 agreement rises 0.771/0.783 → **0.792/0.792** and DLPFC-7 `looks7` rises 0.498 → **0.512** (imaging 0.699 → 0.684; single-draw 151672 0.946 → 0.849). Composition-only auto-K shifts 0.793 → 0.753 (fK holds 0.790).
+- **Depth nulls & binary SVGs:** Across 9 depth laws (90 runs), counts hold 3/90 dom & 3/90 SVGs (4g); binary holds 6/90 dom & 0/90 SVGs; equal-depth stays **0/10**. Binarized real-depth Poisson SVGs drop **21 → 0 / 15,000**; binarized gamma-Poisson drops **78 → 21 / 15,000** (7/15 runs).
+- **RAM density, scale walls & concurrent BLAS:** Sparse 1M × 5k (12 nnz/cell) CPU takes 558 s / 8.9 GiB (~10 GiB at 100 nnz, ~23 GiB at 371 nnz); held-out smoothing adds ~15–30% wall at 300k–1M (1M × 100g GPU 201 → 244 s). Concurrent fits yield identical labels (48/48 exact), though BLAS pools may stay at 1 thread afterward.
+- **Multi-section, `transform()` & CCC:** Multi-section hits **0.991–1.000** across all 16 regimes (strong + sd 0.5: 0.901 → **0.991**). Reusing a section name in `transform(samples=...)` applies fitted chemistry; pass a new name for unseen batches. Direct `find_svgs` on log data does not warn (`fit_anndata` does); collinear receptors & tiny scales remain CCC limits.
+- **Open constants (18 tracked, down from 21):** Retiring `lam_aniso`, `tensor_weight`, `READ_RANGE`, and `CLEAR` (4 retired) while tracking `SLOPE = 8.0` open and retaining `ccc.py` `w_het` reduces open targets from **21 → 18** (`n_folds = 8` is flat across 4..16; `scan.py` & `fine.py` constants are documented openly below).
 
 <details>
-<summary><b>Code-Verified Open Constants & Scaling Reference (v0.13.0, 21 Open Targets)</b></summary>
+<summary><b>Code-Verified Open Constants & Scaling Reference (v0.14.0, 18 Open Targets)</b></summary>
 
-- **Retired in v0.13.0 (`svg.py`, 4 cliffs CLOSED):** `focal_bands`, `bernstein_scale`, `broad_bands`, and `variance_form` were deleted with the old probe/resolvent SVG engine.
-- **Carried CCC (`ccc.py`, 2 open):** `w_het` (`ccc.py:1916`, gate 0.01, exponents 2 & 4); `w_lo` (`ccc.py:1945`, Laplace weight 1.0).
-- **Domains (`domains.py`, 15 open; exact `v0.13.0` line numbers):**
-  - `n_folds = 8` (`domains.py:2464`): Sensitive (fixed-K 0.6224–0.6500 across 4..16; other 8 avg 0.6333; auto-K 0.5925–0.6227).
-  - `lam_aniso = 2.5 * lam_star` (`domains.py:2510, 2747`): Cliff (-0.052 / -0.033 fK, -0.046 / -0.034 aK on v0.12.0).
-  - `tensor_weight = 1.5` (`domains.py:2520`): Cliff (+0.034 / -0.081 fK, +0.006 / -0.056 aK on v0.12.0).
-  - `lam_tensor = max(2.5 h0, 1.5 lam_star)` (`domains.py:2508, 2516, 2539`): Cliff.
-  - `smooth_first_length = lam_star` (`domains.py:2657`): Cliff.
-  - `min_comp_cells = 32` (`domains.py:2982, 3023`): Open cliff (auto-K torn tissue 0.600 at 31 cells vs. 0.030 at 32 cells).
-  - Sensitive K (9, carried from v0.11.0): `tensor_dirs = 4` (`:1186`), `energy_cut = 0.90` (`:2429`), `r_sf_cap = 18` (`:2429`), `edge_thresh = 4.0` (`:2554`), `w_aniso_floor = 0.04` (`:1159`), `kappa_clip = 100.0` (`:1147`), `cov_shrink = 0.20` (`:2699`), `overdisp_cap = 2.0` (`:743`), `moran_z_crit_mult = 1.0` (`:2439`, Bonferroni-derived `z_crit`).
+- **Retired in v0.14.0 (`domains.py`, `resolution.py`, 4 cliffs CLOSED):** `lam_aniso` and `tensor_weight` (held-out anisotropic smoothing) plus `READ_RANGE` and `CLEAR` (flat-vs-graded forest Ward gains and inner-cell profile shares) were deleted.
+- **Carried CCC (`ccc.py`, 2 open):** `w_het` (`ccc.py:1909, 2029`, gate 0.01, exponents 2 & 4, kept on top of unit-RMS triplet normalization & exact ANOVA variance share); `w_lo` (`ccc.py:1941`, Laplace weight 1.0).
+- **Domains (`domains.py`, 13 open; exact v0.14.0 line numbers):**
+  - `n_folds = 8` (`domains.py:2509`): Now flat across 4..16 (fixed-K 0.6413–0.6520, mean **0.6458**, std **0.0038** vs. 0.0088 in v0.13.0; auto-K 0.595–0.606).
+  - `lam_tensor = max(2.5 h0, 1.5 lam_star)` (`domains.py:2557, 2596, 2619`): Open cliff.
+  - `smooth_first_length = lam_star` (`domains.py:2784`): Open cliff.
+  - `min_comp_cells = 32` (`domains.py:3141, 3182`): Open cliff (auto-K torn tissue 0.600 at 31 cells vs. 0.030 at 32 cells).
+  - Sensitive K (9, carried from v0.11.0): `tensor_dirs = 4` (`:1192`), `energy_cut = 0.90` (`:2474`), `r_sf_cap = 18` (`:2474`), `edge_thresh = 4.0` (`:2634`), `w_aniso_floor = 0.04` (`:1165`), `kappa_clip = 100.0` (`:1153`), `cov_shrink = 0.20` (`:2828`), `overdisp_cap = 2.0` (`:744`), `moran_z_crit_mult = 1.0` (`:2484`, Bonferroni-derived `z_crit`).
 - **Fine structures (`fine.py`, 1 open):**
-  - `NEIGHBOURS = 6.0` (`fine.py:27`): Sensitive (fixed-K 0.6352 at 3, 0.6456 at 12; 42/44 exact counts at 12).
-- **Auto-K resolution (`resolution.py`, 3 open + 2 flat):**
-  - `READ_RANGE = 16.0` (`resolution.py:27`): Open cliff (`8 / 32` moves K on 10 and 10 of 15 slides).
-  - `CLEAR = 3.0` (`resolution.py:28`): Open one-sided cliff (`6` flat; `1.5` loses exact count on 5/18 thin layers & 6/44 flat counts).
-  - `FOREST` leaf range `32–64` (`resolution.py:31`): Open sensitive K (`16–32 / 64–128` moves K on 7 and 3 of 15 slides).
-  - *(Swept flat: `SLOPE = 8.0` [`resolution.py:29`]; `MAX_TWINS = 64` [`resolution.py:30`].)*
-- **Other `v0.13.0` constants:** Fine (`fine.py`): `SHUFFLES = 8`, 0.05 basis share, 8 Krylov waves swept flat; 3 candidates flat upward; 0.05 shrinkage moves `bz9` -0.113 at 0.10. Gene test (`svg.py`, `focal.py`, `tilenull.py`): 4 walk steps, 2 & 8 focal steps, 64 top groups, 4th-largest cap, 2-SE unit, `n^(1/4)` depth classes, 0.5 self-weight, 24 freqs (pre-delivery combined sweep).
-- **Multi-section (`sections.py`, 6 constants) & solvers:** `WIDTH = 1.6` (`:27`), `CUT = 3.5` (`:28`), `DIRECTIONS = 24` (`:29`), `RANK = 64` (`:30`), `MAX_WINDOWS = 2048` (`:31`), `MAX_TOTAL = 16384` (`:32`). Flat: Potts `beta` `[1.5, 8.0]`. Unswept: `tilenull.py` 3-node Gauss. Exact LU for N <= 10k (2D) / 3k (3D); canonical XOR AMG for large grids.
+  - `NEIGHBOURS = 6.0` (`fine.py:29`): Open sensitive constant.
+- **Auto-K resolution (`resolution.py`, 2 open + 1 flat):**
+  - `SLOPE = 8.0` (`resolution.py:29`): Open sensitive K (flat on unmodified Open-15, sensitive on permuted-layer real tissues: 14/7/4 of 30 at 4/8/16).
+  - `FOREST` leaf range 32–64 (`resolution.py:31`): Open sensitive K.
+  - *(Swept flat: `MAX_TWINS = 64` [`resolution.py:30`].)*
+- **Scan & fine constants:** Hidden-niche scan (`scan.py`): `BLOCK = 1024` (`:25`), `CUT = 4.0` (`:26`), `MOST = 16` (`:27`), self-weight cut-off 0.5 (`:76`), place cap 512 (`:163`). Fine (`fine.py`): `SHUFFLES = 8`, `WITNESSES = 5_000` (`:31`), 0.05 basis share, 0.05 shrinkage (`:218`).
+- **Gene test constants (`svg.py`, `focal.py`, `tilenull.py`):** 4 walk steps, 2 & 8 focal steps, 64 top groups, 4th-largest cap, 2-SE unit, n^(1/4) depth classes, 0.5 self-weight, 24 freqs.
+- **Multi-section (`sections.py`, 6 constants) & solvers:** `WIDTH = 1.6` (`:27`), `CUT = 3.5` (`:28`), `DIRECTIONS = 24` (`:29`), `RANK = 64` (`:30`), `MAX_WINDOWS = 2048` (`:31`), `MAX_TOTAL = 16384` (`:32`). Flat: Potts `beta` [1.5, 8.0]. Exact LU for N <= 10k (2D) / 3k (3D); canonical XOR AMG for large grids; ref-counted BLAS locking (`solver.py`, identical labels across concurrent fits).
 
 </details>
 

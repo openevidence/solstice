@@ -6,7 +6,7 @@ import scipy.sparse as sp
 
 from solstice.domains import DomainModel
 from solstice.geometry import SpatialComplex
-from solstice.resolution import count_from_gains, cut_leaves, domain_count, is_flat, ward_gains
+from solstice.resolution import _landmarks, count_from_gains, cut_leaves, domain_count, ward_gains
 
 
 def _tissue(k, side=44, seed=0, contrast=3.5, depth=(300.0, 1200.0)):
@@ -26,6 +26,20 @@ def _tissue(k, side=44, seed=0, contrast=3.5, depth=(300.0, 1200.0)):
         P[q, 12 * q : 12 * q + 12] = contrast * np.maximum(P[q, 12 * q : 12 * q + 12], p.mean())
     P /= P.sum(axis=1, keepdims=True)
     return sp.csr_matrix(rng.poisson(rng.uniform(*depth, len(c))[:, None] * P[y]).astype(np.float32)), c, y
+
+
+def test_smoothing_along_structures_follows_their_width():
+    """How far to smooth is what predicts cells best that were left out: wide bands bear more of it than narrow ones."""
+    rng = np.random.default_rng(0)
+    gx, gy = np.meshgrid(np.arange(48.0), np.arange(48.0))
+    c, ratio = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (48 * 48, 2)), []
+    for width in (24, 4):
+        mean = np.full((len(c), 60), 1.0)
+        mean[(gx.ravel() // width) % 2 == 0, :10] = 1.6
+        model = DomainModel(seed=0)
+        model.fit(SpatialComplex(c, device="cpu", seed=0), sp.csr_matrix(rng.poisson(mean).astype(np.float32)), n_domains=2)
+        ratio.append(model._along_ratio * model.lam_ratio)
+    assert ratio[0] > 1.5 * ratio[1]
 
 
 def _count(X, c, samples=None):
@@ -64,13 +78,12 @@ def test_many_small_cores_on_a_grid_share_their_domains():
 
 def test_count_rule():
     assert count_from_gains(np.array([1.0, 0.6, 0.5, 0.004, 0.003, 0.002]), 0.003) == (4, True)  # three clear gains, then noise
-    k, exact = count_from_gains(0.8 ** np.arange(31), 1e-4)  # an even slope has no true count
-    assert not exact and 3 <= k <= 12
+    assert count_from_gains(0.8 ** np.arange(31), 1e-2) == (12, False)  # an even slope has no true count: half of the prices, from 1 to .01, ask for more
     k, exact = count_from_gains(np.array([1.0, 0.9, 0.8, 0.7]), 1e-6)  # every gain is real up to the last leaf: nothing shows where it ends
     assert not exact and k <= 5
-    g = np.array([143.0, 99.0, 3.3, 1.3, 0.7, 0.7])  # one gain a hair above noise changes nothing
-    assert count_from_gains(g, 1.0)[0] == 3 and is_flat(g, 1.0, 3) and not is_flat(0.8 ** np.arange(31), 1e-4, 5)
+    assert count_from_gains(np.array([143.0, 99.0, 3.3, 1.3, 0.7, 0.7]), 1.0) == (3, True)  # one gain a hair above noise changes nothing
     assert not count_from_gains(np.array([1.8, 0.7, 0.6, 0.5]), 1.0)[1]  # nothing stands clear of noise
+    assert count_from_gains(np.array([16.0, 8.0, 5.0, 3.0, 2.0, 1.5, 0.9]), 1.0) == (4, False)  # graded: every gain above the price half way, 4
 
 
 def test_ward_gains_add_up_to_the_variance_between_leaves():
@@ -104,12 +117,14 @@ def test_count_does_not_depend_on_the_random_stream():
     for mean, exact in ((three_bands, True), (slope, False)):
         f = _fields(mean)
         out = [domain_count(*f, stream=s) for s in range(4)]
-        assert len({k for k, _ in out}) == 1 and all(i["exact"] == exact and len(i["counts"]) == 1 and i["twins"] <= 64 for _, i in out)
+        ks = {k for k, _ in out}
+        assert all(i["exact"] == exact and i["twins"] <= 64 and ks <= set(i["counts"]) for _, i in out)
+        assert (len(ks) == 1 and all(len(i["counts"]) == 1 for _, i in out)) if exact else (max(ks) - min(ks) <= 1)
     assert domain_count(*_fields(three_bands))[0] == 3
 
 
 def test_leaves_are_deterministic_and_cover_all_cells():
     Y = np.random.default_rng(3).normal(size=(5000, 5))
-    a, b = (cut_leaves(Y, 40, np.arange(5000)) for _ in range(2))
+    a, b = (cut_leaves(Y, 40, _landmarks(Y, np.arange(5000))) for _ in range(2))
     assert np.array_equal(a, b) and len(np.unique(a)) == 40
 

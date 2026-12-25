@@ -490,15 +490,18 @@ def find_svgs(
                 level, Y, squares = band.level, band.level.means(U), band.level.squares(U2)
             P[m] = band.pvalues(Y, squares, third, testable)
 
-        S = np.empty(Xb.shape, dtype=np.float32)
-        for i, cells in enumerate(sections):
-            S[cells] = measured[i] * _normal_scores(Xb[cells] / np.maximum(depth[cells], 1e-300)[:, None] if undivided else Xb[cells])
-        S = arrays.put(S)
-        spots = in_like_places(S, measured, balanced=False)
-        if counts:
+        if zero_one:
+            spots = in_like_places(U, measured, balanced=False)
+        else:
+            S = np.empty(Xb.shape, dtype=np.float32)
             for i, cells in enumerate(sections):
-                S[cells] = arrays.put(measured[i][None]) * _balanced(arrays, X_[cells], np.sqrt(depth[cells]))
-            spots = np.minimum(0.95, 2.0 * np.minimum(spots, among_like_cells(S, measured, balanced=True)))          # the better of two
+                S[cells] = measured[i] * _normal_scores(Xb[cells] / np.maximum(depth[cells], 1e-300)[:, None] if counts else Xb[cells])
+            S = arrays.put(S)
+            spots = in_like_places(S, measured, balanced=False)
+            if counts:
+                for i, cells in enumerate(sections):
+                    S[cells] = arrays.put(measured[i][None]) * _balanced(arrays, X_[cells], np.sqrt(depth[cells]))
+                spots = np.minimum(0.95, 2.0 * np.minimum(spots, among_like_cells(S, measured, balanced=True)))          # the better of two
         P[len(bands) : -1] = spots
 
         marks, parts, there = U if undivided else S, np.ones((len(sections), b - a)), np.zeros((len(sections), b - a), dtype=bool)

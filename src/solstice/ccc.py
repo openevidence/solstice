@@ -1730,6 +1730,10 @@ def find_signaling(
 
     L_mat = np.column_stack([get_col(li) for li in uniq_L])
     R_mat = np.column_stack([get_col(ri) for ri in uniq_R])
+    _l_rms = np.sqrt(np.mean(L_mat * L_mat, axis=0, keepdims=True))
+    _r_rms = np.sqrt(np.mean(R_mat * R_mat, axis=0, keepdims=True))
+    L_mat = L_mat / np.where(_l_rms > 0.0, _l_rms, 1.0)
+    R_mat = R_mat / np.where(_r_rms > 0.0, _r_rms, 1.0)
     L_bg = np.percentile(L_mat, 10, axis=0, keepdims=True)
     L_pos_mat = np.maximum(0.0, L_mat - L_bg)
     dL_clean, _ = ols_orth_residual(W_sender, L_mat, device=dev)
@@ -1886,37 +1890,29 @@ def find_signaling(
                 var_ys_geo_pool[s_i, j0:j1] = np.mean(Ybs * Ybs, axis=0)
                 pool_spec_exc[s_i][j0:j1] = eng_s.spec_excess_phi(Ybs)
 
-    if var_x_ref is None:
-        if is_sp:
-            X_ref = X_csc if X_csc is not None else X.tocsc()
-            mu_r = np.asarray(X_ref.mean(axis=0)).ravel().astype(np.float64)
-            ex2_r = np.asarray(X_ref.power(2).mean(axis=0)).ravel().astype(np.float64)
-            var_x_ref = np.maximum(ex2_r - mu_r * mu_r, 0.0)
-        else:
-            var_x_ref = np.var(np.asarray(X, dtype=np.float64), axis=0)
-    if var_x_ref is not None and np.any(var_x_ref > 1e-12):
-        med_var_ref = float(np.median(var_x_ref[var_x_ref > 1e-12]))
-    else:
-        vl = np.var(L_mat, axis=0)
-        med_var_ref = float(np.median(vl[vl > 1e-12])) if np.any(vl > 1e-12) else 1.0
-
     n_pairs = len(parsed)
     pair_ctx = []
     for p_idx, p in enumerate(parsed):
         li, ri, t_idxs = p["L"], p["R"], p["targets"]
-        L_vec = get_col(li)
-        R_vec = get_col(ri)
+        L_vec = L_mat[:, l2pos[li]]
+        R_vec = R_mat[:, r2pos[ri]]
         r_min_shift = min(0.0, float(np.min(R_vec)))
         R_pos = R_vec - r_min_shift
         R_bar_cf = R_bar_all[:, r2pos[ri]]
         R_bar_pos = R_bar_cf - r_min_shift
         R_res = R_res_all[:, r2pos[ri]]
-        # Shift- and scale-invariant within-domain receptor variance fraction
-        r_res_frac = float(np.var(R_res) / max(float(np.var(R_vec)), 1e-6 * med_var_ref, 1e-12))
+        # Shift- and scale-invariant, triplet-local within-domain receptor variance share 1 - R^2_geo(R)
+        # (floored at 1e-6 relative variance, i.e. CV < 0.1% treated as constitutive since R_vec is unit-RMS);
+        # channel gate keeps Channel 2 (which lacks receptor control) off whenever R varies within domains.
+        _var_r = float(np.var(R_vec))
+        r_res_frac = float(np.clip(float(np.var(R_res)) / max(_var_r, 1e-6), 0.0, 1.0)) if _var_r > 0.0 else 0.0
         w_het = float(r_res_frac / (r_res_frac + 0.01))
 
         if t_idxs is not None:
             T_mat_raw = np.mean(np.column_stack([get_col(ti) for ti in t_idxs]), axis=1, keepdims=True)
+            _t_rms = float(np.sqrt(np.mean(T_mat_raw * T_mat_raw)))
+            if _t_rms > 0.0:
+                T_mat_raw = T_mat_raw / _t_rms
             one_sided = True
             use_nbr_ctrl = False
             use_oof_prog = False

@@ -53,7 +53,7 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
         groups = [[] for _ in range(len(uniq_c))]
         for idx_i in range(N):
             groups[int(inv_orig[idx_i])].append(idx_i)
-        d_floor = max(1e-3 * h0, 1e-8)
+        d_floor = max(1e-3 * h0, 1e-300)
         eu_list, ev_list, el_list, s1_list = [], [], [], []
         for k_e in range(len(edges_u)):
             ga = groups[int(edges_u[k_e, 0])]
@@ -82,12 +82,12 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
         return edges_exp, elen_exp, star0_exp, star1_exp, area_u, perim_u
 
     try:
-        tri = Delaunay(c_ord)
+        c_unit = (c_ord - c_ord.mean(axis=0, keepdims=True)) / max(h0, 1e-300); tri = Delaunay(c_unit)
     except Exception as exc:
         rng_j = np.random.default_rng(0)
-        coords_j = c_ord + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=c_ord.shape)
+        coords_j = c_ord + rng_j.normal(0.0, max(h0 * 1e-5, 1e-300), size=c_ord.shape)
         try:
-            tri = Delaunay(coords_j)
+            tri = Delaunay((coords_j - coords_j.mean(axis=0, keepdims=True)) / max(h0, 1e-300))
         except Exception:
             raise ValueError(f"2D spatial coordinates could not be triangulated: {exc}") from exc
 
@@ -109,7 +109,7 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     is_gabriel = dm >= 0.48 * elen
     keep = (elen <= void_cut) & (is_gabriel | (elen <= 1.5 * h0))
     edges = edges[keep]
-    elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-8))
+    elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-300))
 
     e_tri_u = np.concatenate([simplices[:, 0], simplices[:, 1], simplices[:, 2]])
     e_tri_v = np.concatenate([simplices[:, 1], simplices[:, 2], simplices[:, 0]])
@@ -118,7 +118,7 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     dv = coords2d[e_tri_v] - coords2d[opp]
     dot_uv = np.sum(du * dv, axis=1)
     cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
-    cot = np.clip(dot_uv / np.maximum(cross_uv, 1e-12), 0.0, 20.0)
+    cot = np.clip(dot_uv / np.maximum(cross_uv, max(1e-12 * h0 * h0, 1e-300)), 0.0, 20.0)
     eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
     W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
     star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
@@ -154,7 +154,7 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
 def _detect_serial_sections_3d(coords3d: np.ndarray, h0_xy: float):
     """Detect stacked discrete z-sections whose inter-slice gap exceeds isotropic 2.2 * h0_xy."""
     z = coords3d[:, 2]
-    z_round = np.round(z / max(1e-4 * h0_xy, 1e-8)) * max(1e-4 * h0_xy, 1e-8)
+    z_step = max(1e-4 * h0_xy, 1e-300); z_round = np.round(z / z_step) * z_step
     uniq_z, inv = np.unique(z_round, return_inverse=True)
     if len(uniq_z) < 2:
         return None
@@ -231,10 +231,10 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
         # Exact 3D finite-volume prism conductance across face area A_face = 0.5*(star0_2d[u]+star0_2d[v]):
         # w_z = A_face / dz_gap
         a_face = 0.5 * (star0_2d_all[eu] + star0_2d_all[ev])
-        w_z = np.maximum(a_face / max(dz_gap, 1e-8), 0.05 * (h0_xy ** 2) / max(dz_gap, 1e-8))
+        w_z = np.maximum(a_face / max(dz_gap, 1e-300), 0.05 * (h0_xy ** 2) / max(dz_gap, 1e-300))
         all_u.append(eu)
         all_v.append(ev)
-        all_elen.append(np.maximum(d3, max(1e-3 * h0_xy, 1e-8)))
+        all_elen.append(np.maximum(d3, max(1e-3 * h0_xy, 1e-300)))
         all_s1.append(w_z)
 
     edges = np.column_stack([np.concatenate(all_u), np.concatenate(all_v)]).astype(np.int64)
@@ -251,12 +251,12 @@ def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
     ord_c = canonical_cell_order(coords3d)
     c_ord = coords3d[ord_c]
     try:
-        tri = Delaunay(c_ord)
+        c_unit = (c_ord - c_ord.mean(axis=0, keepdims=True)) / max(h0, 1e-300); tri = Delaunay(c_unit)
     except Exception as exc:
         rng_j = np.random.default_rng(0)
-        coords_j = c_ord + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=c_ord.shape)
+        coords_j = c_ord + rng_j.normal(0.0, max(h0 * 1e-5, 1e-300), size=c_ord.shape)
         try:
-            tri = Delaunay(coords_j)
+            tri = Delaunay((coords_j - coords_j.mean(axis=0, keepdims=True)) / max(h0, 1e-300))
         except Exception:
             raise ValueError(f"3D spatial coordinates could not be tetrahedralized: {exc}") from exc
 
@@ -275,7 +275,7 @@ def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
     is_gabriel = dm >= 0.48 * elen
     keep = (elen <= void_cut) & (is_gabriel | (elen <= 1.5 * h0))
     edges = edges[keep]
-    elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-8))
+    elen = np.maximum(elen[keep], max(1e-3 * h0, 1e-300))
 
     p = [coords3d[simplices[:, k]] for k in range(4)]
     e_max_tet = np.maximum.reduce([np.linalg.norm(p[b] - p[a], axis=1) for a, b, _, _ in pairs])
@@ -302,7 +302,7 @@ def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
         n2 = np.cross(q[b] - q[c], e_opp)
         n1n2 = np.sum(n1 * n2, axis=1)
         n1xn2 = np.linalg.norm(np.cross(n1, n2), axis=1)
-        cot_dih = np.clip(n1n2 / np.maximum(n1xn2, 1e-12), 0.0, 20.0)
+        cot_dih = np.clip(n1n2 / np.maximum(n1xn2, max(1e-12 * (h0 ** 4), 1e-300)), 0.0, 20.0)
         w_tet = (len_opp * cot_dih) / 6.0
         eu = np.minimum(st[:, a], st[:, b])
         ev = np.maximum(st[:, a], st[:, b])
@@ -318,7 +318,7 @@ def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
 
     vol = float(np.sum(star0))
     dirichlet_lin = float(np.sum(star1 * (elen ** 2))) / 3.0
-    if dirichlet_lin > 1e-12:
+    if dirichlet_lin > 0.0:
         star1 = star1 * (vol / dirichlet_lin)
 
     faces = np.vstack([st[:, [0, 1, 2]], st[:, [0, 1, 3]], st[:, [0, 2, 3]], st[:, [1, 2, 3]]])
@@ -349,7 +349,7 @@ def _finalize_large_n_fv_weights(N: int, edges: np.ndarray, elen: np.ndarray, h0
     w_raw = np.maximum((h0 / elen) * np.exp(-0.25 * (elen / h0) ** 2), 0.05)
     measure = float(np.sum(star0))
     dirichlet_lin = float(np.sum(w_raw * (elen ** 2))) / float(ndim)
-    star1 = w_raw * (measure / max(dirichlet_lin, 1e-12))
+    star1 = w_raw * (measure / max(dirichlet_lin, 1e-300))
     boundary = (4.0 * np.sqrt(measure)) if ndim == 2 else (6.0 * (measure ** (2.0 / 3.0)))
     return star0, star1, measure, boundary
 
@@ -371,7 +371,7 @@ def _knn_in_order(coords: np.ndarray, h0: float, r_char: float, device: str):
     N, ndim = coords.shape
     k_nbr = 8 if ndim == 2 else 14
     void_cut = max(1.5 * r_char, 2.2 * h0)
-    d_floor = max(1e-3 * h0, 1e-8)
+    d_floor = max(1e-3 * h0, 1e-300)
 
     if ndim == 2 and device == "cuda" and torch is not None and torch.cuda.is_available():
         # Center in float64 BEFORE float32 cast so large mosaic offsets (1e6-1e7) preserve sub-micron precision!
@@ -531,7 +531,7 @@ class SpatialComplex:
 
         # Rotation-invariant flat-3D guard via 3x3 Gram eigh (zero N x 3 U allocation!)
         if raw_c.shape[1] == 3:
-            xy_scale = max(float(np.std(raw_c[:, 0])), float(np.std(raw_c[:, 1])), 1e-12)
+            xy_scale = max(float(np.std(raw_c[:, 0])), float(np.std(raw_c[:, 1])), 1e-300)
             if float(np.std(raw_c[:, 2])) <= 1e-6 * xy_scale:
                 raw_c = raw_c[:, :2]
             else:
@@ -627,7 +627,8 @@ class SpatialComplex:
         vals = np.concatenate([self.star1, self.star1])
         W = sp.csr_matrix((vals, (rows, cols)), shape=(self.N, self.N))
         rs = self.K.diagonal()
-        inv_rs = np.where(rs > 1e-12, 1.0 / np.maximum(rs, 1e-12), 0.0)
+        rs_pos = rs[rs > 0.0]; rs_floor = max(float(np.median(rs_pos)) * 1e-12, 1e-300) if len(rs_pos) else 1e-300
+        inv_rs = np.where(rs > rs_floor, 1.0 / np.maximum(rs, rs_floor), 0.0)
         self.G0 = (sp.diags(inv_rs) @ W).tocsr()
 
         self._direct_small = self.N <= (10_000 if self.ndim == 2 else 3_000)
@@ -644,7 +645,19 @@ class SpatialComplex:
         ends = np.sort(rank[self.edges], axis=1)
         o = np.lexsort((ends[:, 1], ends[:, 0]))
         new.edges, new.elen, new.star1 = ends[o], self.elen[o], self.star1[o]
-        new.K, new.G0 = self.K[order][:, order].tocsr(), self.G0[order][:, order].tocsr()
+        new.K = new.build_stiffness(new.star1)
+        u, v = new.edges[:, 0], new.edges[:, 1]
+        W = sp.csr_matrix(
+            (np.concatenate([new.star1, new.star1]), (np.concatenate([u, v]), np.concatenate([v, u]))),
+            shape=(self.N, self.N),
+        )
+        rs = new.K.diagonal()
+        rs_pos = rs[rs > 0.0]
+        rs_floor = max(float(np.median(rs_pos)) * 1e-12, 1e-300) if len(rs_pos) else 1e-300
+        inv_rs = np.where(rs > rs_floor, 1.0 / np.maximum(rs, rs_floor), 0.0)
+        new.G0 = (sp.diags(inv_rs) @ W).tocsr()
+        new.K.sort_indices()
+        new.G0.sort_indices()
         new.smoother = Smoother(new.M_diag, new.K, np.arange(self.N), self.h0, gpu=self.device == "cuda", direct=self._direct_small)
         return new
 
@@ -654,6 +667,10 @@ class SpatialComplex:
         u, v = self.edges[:, 0], self.edges[:, 1]
         d = np.arange(self.N)
         degree = np.bincount(self.edges.ravel(), weights=np.repeat(w_e, 2), minlength=self.N)
+        keep = (w_e > 0.0) & ((degree[u] + w_e) > degree[u]) & ((degree[v] + w_e) > degree[v])
+        if not np.all(keep):
+            u, v, w_e = u[keep], v[keep], w_e[keep]
+            degree = np.bincount(np.concatenate([u, v]), weights=np.concatenate([w_e, w_e]), minlength=self.N)
         rows = np.concatenate([u, v, d])
         cols = np.concatenate([v, u, d])
         vals = np.concatenate([-w_e, -w_e, degree])
@@ -708,7 +725,7 @@ class NyquistGrid:
         self.L_omega = float(L_omega)
         if max_dim is None:
             max_dim = 512 if self.ndim == 2 else 96
-        self.dx = max(0.5 * self.h0, 1e-6)
+        self.dx = max(0.5 * self.h0, 1e-300)
         mins = self.coords.min(axis=0)
         maxs = self.coords.max(axis=0)
         pad = 4.0 * self.h0

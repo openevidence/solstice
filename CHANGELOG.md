@@ -2,6 +2,25 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.14.0 (2026-12-25)
+
+### Added
+- **2-hop local hidden-niche scanner (`src/solstice/scan.py`):** Scans 2-hop neighborhoods for local expression programs hidden inside host domains, lifting 20-cell hidden niches in 8,100 cells from **0.019 -> 0.987** F1 (both fixed-K and auto-K).
+- **Held-out smoothing & forest auto-K (`domains.py`, `resolution.py`):** Learns anisotropic smoothing on held-out folds (retiring `lam_aniso` and `tensor_weight`) and replaces twin counting with forest Ward gains (`SLOPE = 8.0`, retiring `READ_RANGE` and `CLEAR`).
+- **Auto-K & fold-stability gains:** Cuts `n_folds` 4..16 fixed-K scatter **2.3x** (**0.635 -> 0.646**, auto-K 0.595–0.606), lowers Open-15 auto-K |dK| **1.60 -> 1.20**, lifts SDMBench-8 auto-K **0.660 -> 0.697**, and lifts all 16 multi-section regimes to **0.991–1.000**.
+- **Mixture-aware inner-cell refinement (`src/solstice/fine.py`):** Cures mixed-cell-type domains (**0.295 -> 0.943** at K = 4, **0.391 -> 0.946** at K = 5 with 5/5 niche F1 = 1.000, **0.797 -> 0.948** auto-K, **0.422 -> 0.944** at 3x UMI) and hits **0.996–1.000** across all 12 small-structure configs (20-cell in 8.1k aK **0.342 -> 1.000**, 2-cell layer aK **0.679 -> 0.999**).
+- **Scale-invariant triplet-normalized CCC (`src/solstice/ccc.py`):** Unit-RMS normalization of `(L, R, T)` triplets and exact within-domain ANOVA variance share (retaining v0.13.0's `w_het` channel gate) keep p-value drift **<= 5e-10** (**<= 2e-12** targeted) across 12 orders & unqueried 1e4–1e6 scaling, with **4/700** (0.57%) q-FPs across domain-marker nulls (matching v0.13.0).
+- **DepthCurves residuals for binary 0/1 focal SVGs (`src/solstice/svg.py`):** Passes exact `DepthCurves` residuals `U` into `HotSpots` for binary 0/1 inputs, cutting binarized real-depth Poisson false SVGs **21 -> 0 / 15,000** (gamma-Poisson **78 -> 21 / 15,000**, 7/15 runs) while preserving binary focal power and count/continuous SVGs.
+- **Scale-invariant 2D/3D geometry & canonical invariants (`geometry.py`, `domains.py`, `scan.py`, `solver.py`):** Normalizes Delaunay coordinates and `Smoother` mass matrices (3D 1e-3 collapse **0.011 -> 1.000**), rebuilds `taken_in()` `K`/`G0` in canonical sorted CSR order, guards single-pass canonicalization and remaps `hot_["places"]`, and guards full-rank `known` cancellation in `scan.py`.
+- **Half-fold safety & concurrent fits (`domains.py`, `solver.py`):** Slices `_active_tie` in half-fold SVD and restores it in `transform()`, orders `contrasts()` canonically above `WITNESSES = 5_000`, prunes FP64 `deg + w == deg` ghost edges, and ensures identical domain labels across concurrent fits (48/48 exact; BLAS pools may stay at 1 thread afterward).
+
+### Changed & Disclosed Tradeoffs (Paired Against v0.13.0)
+- **Open-15, cohorts & scale gains:** Open-15 fK ARI **0.6500 -> 0.6519** (DLPFC-7 **0.542 -> 0.547**, SDMBench-8 0.7438, fK PAS **0.0196 -> 0.0172**, aK PAS 0.0123 -> 0.0156), 91-region F1 **0.743 -> 0.750** (<250-cell **0.706 -> 0.723**), joint cohorts **0.644 -> 0.653** / 3x-thinned **0.629 -> 0.640**, 300k K = 20 **0.939 -> 0.972**, torn tissue up 4/6 (1 eq, 1 down).
+- **Auto-K cortex & flat layers:** Open-15 auto-K DLPFC-7 shifts **0.548 -> 0.495** (overall auto-K **0.608 -> 0.603**; flat real layers exact K in 7/30 vs. 18/30, DLPFC 2/14 vs. 12/14), `copy2` mean |dK| rises **0.133 -> 0.467** (max 2), and SVG marker AUROC spans **0.897–0.996**.
+- **Non-cortex Visium PAS & auto-K:** Held-out count prediction rises on 3/3 slides while sub-spot smoothing raises PAS/K vs. v0.13.0: prostate fK 0.0115 -> 0.1084 / aK 0.0076 -> 0.0631 (K 5 -> 9), ovarian 0.0260 -> 0.0535 / 0.0032 -> 0.0284 (K 3 -> 6), posterior brain 0.0194 -> 0.0745 / 0.0083 -> 0.0799 (K 6 -> 12), `mob19k` 0.019 -> 0.053 (v0.15.0 priority #1).
+- **Detached copies, thinning & walls:** One-sample detached copies stay 0/40 aK (19/45 runs have 1–8 stray cells vs. 22/45). On `samples=`, 5 slides exceed 1% stray (baristaseq_s3 18/1,690, DLPFC 151670 47/3,498, 151671 51/4,110, by3_1k 15/1,207, bz9 19/1,053; v0.13.0 split half a slide in 3/90 runs). `small_180` K = 4 has 1/180 drift; 3x-thin 151672 is 0.849; scale walls +15–30%.
+- **Open constants inventory (18 open targets, down from 21):** Retires `lam_aniso`, `tensor_weight`, `READ_RANGE`, and `CLEAR` (4 retired) while tracking `SLOPE = 8.0` open and retaining `ccc.py` `w_het`; `n_folds = 8` is flat across 4..16; `scan.py`'s `BLOCK`, `CUT`, `MOST`, self-weight cut-off 0.5, place cap 512, and `fine.py`'s `WITNESSES = 5_000` are documented openly.
+
 ## v0.13.0 (2026-12-24)
 
 ### Added

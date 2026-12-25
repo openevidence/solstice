@@ -26,6 +26,9 @@ except ImportError:
 
 ROUNDS = 300
 _inside = threading.local()
+_blas_lock = threading.Lock()
+_blas_depth = 0
+_blas_ctx = None
 
 
 def cores() -> int:
@@ -41,6 +44,7 @@ def _controller() -> ThreadpoolController:
 
 def share_out(task, items: list, crew: int | None = None) -> list:
     """[task(i) for i in items], on all cores (or on a smaller crew); whatever a task calls itself stays on one."""
+    global _blas_depth, _blas_ctx
     n = 1 if getattr(_inside, "task", False) else min(crew or cores(), cores(), len(items))
     if n <= 1:
         return [task(i) for i in items]
@@ -49,8 +53,20 @@ def share_out(task, items: list, crew: int | None = None) -> list:
         _inside.task = True
         return task(i)
 
-    with _controller().limit(limits=1, user_api="blas"), ThreadPoolExecutor(n) as pool:
-        return list(pool.map(run, items))
+    with _blas_lock:
+        if _blas_depth == 0:
+            _blas_ctx = _controller().limit(limits=1, user_api="blas")
+            _blas_ctx.__enter__()
+        _blas_depth += 1
+    try:
+        with ThreadPoolExecutor(n) as pool:
+            return list(pool.map(run, items))
+    finally:
+        with _blas_lock:
+            _blas_depth -= 1
+            if _blas_depth == 0 and _blas_ctx is not None:
+                ctx, _blas_ctx = _blas_ctx, None
+                ctx.__exit__(None, None, None)
 
 
 def _aggregates(K: sp.csr_matrix, smallest: int = 2000) -> list[sp.csr_matrix]:
@@ -89,9 +105,11 @@ class Smoother:
     """M: weights of the cells; K: stiffness (rows sum to 0); order: cells in spatial order; h: their spacing; direct: factorise."""
 
     def __init__(self, M: np.ndarray, K: sp.csr_matrix, order: np.ndarray, h: float, gpu: bool, direct: bool):
-        self.M, self.order, self.h, self.direct = M[order], np.ascontiguousarray(order), h, direct
+        m_pos = M[M > 0.0]
+        self._m_scale = float(np.median(m_pos)) if len(m_pos) else 1.0
+        self.M, self.order, self.h, self.direct = M[order] / self._m_scale, np.ascontiguousarray(order), h, direct
         self.gpu = bool(gpu and torch is not None and torch.cuda.is_available())
-        self.K = K[order][:, order].tocsr()
+        self.K = (K[order][:, order] / self._m_scale).tocsr()
         self.n = len(M)
         self._steps: list[sp.csr_matrix] | None = None
         self._ready: dict = {}
@@ -127,7 +145,7 @@ class Smoother:
         """M + s^2 K as a factor, or as a multigrid hierarchy in single precision on the host or on the card."""
         if K is None and (where, s) in self._ready:
             return self._ready[where, s]
-        A = (sp.diags(self.M) + s * s * (self.K if K is None else K[self.order][:, self.order])).tocsr()
+        A = (sp.diags(self.M) + s * s * (self.K if K is None else K[self.order][:, self.order] / self._m_scale)).tocsr()
         if where == "factor":
             system = spla.splu(A.tocsc())
         else:
@@ -141,10 +159,10 @@ class Smoother:
             matrices, inverse, coarse = [], [], A
             for step in steps:
                 matrices.append(put(coarse))
-                inverse.append(put(2.0 / 3.0 / np.maximum(coarse.diagonal(), 1e-12)[:, None]))
+                cd = coarse.diagonal(); cd_pos = cd[cd > 0.0]; c_fl = max(float(np.median(cd_pos)) * 1e-12, 1e-300) if len(cd_pos) else 1e-300; inverse.append(put(2.0 / 3.0 / np.maximum(cd, c_fl)[:, None]))
                 coarse = (step.T @ coarse @ step).tocsr()
             if plain or coarse.shape[0] > 4000:
-                d = put(1.0 / np.maximum(coarse.diagonal(), 1e-12)[:, None])
+                cd = coarse.diagonal(); cd_pos = cd[cd > 0.0]; c_fl = max(float(np.median(cd_pos)) * 1e-12, 1e-300) if len(cd_pos) else 1e-300; d = put(1.0 / np.maximum(cd, c_fl)[:, None])
                 coarsest = lambda B: B * d  # noqa: E731
             elif card:
                 L = torch.linalg.cholesky(torch.from_numpy(coarse.toarray()).cuda())

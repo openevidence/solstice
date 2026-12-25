@@ -225,3 +225,26 @@ def test_one_row_tissue_svg_no_nan_and_recovers_signal():
     r2 = find_svgs(SpatialComplex(c_both, device="cpu", samples=samp), X_both, seed=0)
     assert not np.any(np.isnan(r2.qvals)), "NaN q-values when one sample is a 1D row"
     assert int((r2.qvals[:5] < 0.05).sum()) == 5
+
+
+def test_binary_01_ubiquitous_gene_focal_depth_null():
+    """Ubiquitous (~99.9% detected) binary 0/1 genes under spatially uneven depth must not trigger false focal SVGs."""
+    rng = np.random.default_rng(1701)
+    side = 45
+    gx, gy = np.meshgrid(np.arange(float(side)), np.arange(float(side)))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (side * side, 2))
+    N, G = len(c), 200
+    # Smooth 4x depth field with a localized shallow dip (like white-matter / low-UMI spots on real slides)
+    r2 = (c[:, 0] - 12.0) ** 2 + (c[:, 1] - 12.0) ** 2
+    L = (0.5 + 1.5 * (c[:, 0] / side)) * (1.0 - 0.65 * np.exp(-r2 / 18.0)) * rng.lognormal(0.0, 0.15, N)
+    p_g = np.concatenate([rng.uniform(0.08, 0.8, G - 10), np.full(10, 12.0)])
+    Xb = sp.csr_matrix((rng.poisson(np.outer(L, p_g)) > 0).astype(np.float32))
+    # Ensure the last 10 genes are ~99.9% detected (not constant 1)
+    for g in range(G - 10, G):
+        if int(Xb[:, g].sum()) == N:
+            Xb[0, g] = 0.0
+    Xb.eliminate_zeros()
+    sv = find_svgs(SpatialComplex(c, device="cpu", seed=0), Xb, seed=0)
+    assert int((sv.qvals < 0.05).sum()) == 0, (
+        f"False binary 0/1 depth SVGs: {sv.table[sv.table['q_val'] < 0.05][['gene', 'p_focal_gkf', 'q_val']]}"
+    )
