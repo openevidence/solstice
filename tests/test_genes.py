@@ -248,3 +248,50 @@ def test_binary_01_ubiquitous_gene_focal_depth_null():
     assert int((sv.qvals < 0.05).sum()) == 0, (
         f"False binary 0/1 depth SVGs: {sv.table[sv.table['q_val'] < 0.05][['gene', 'p_focal_gkf', 'q_val']]}"
     )
+
+
+def test_binary_01_gamma_poisson_and_localized_depth_hotpatch_iut():
+    """Berger IUT binary focal test blocks both ubiquitous Gamma-Poisson 1 - mu(d) peaks and localized 3x depth hot-patches."""
+    rng = np.random.default_rng(709)
+    gx, gy = np.meshgrid(np.arange(50.0), np.arange(50.0))
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (2500, 2))
+    dec = SpatialComplex(c, device="cpu", seed=0)
+
+    # 1. Localized 3%-area 3x depth hot-patch at det=50% (raw-B alone emits ~11 FPs; Berger IUT emits 0!)
+    dep_patch = np.where(np.linalg.norm(c - [25.0, 25.0], axis=1) <= 5.0, 3.0, 1.0)
+    dep_patch = dep_patch / dep_patch.mean()
+    mu_p = np.outer(dep_patch, np.full(150, -np.log(0.5)))
+    Xb_patch = sp.csr_matrix((rng.poisson(mu_p) > 0).astype(np.float32))
+    tbl_p = find_svgs(dec, Xb_patch).table
+    assert int((tbl_p["q_val"] < 0.05).sum()) == 0, f"Localized depth hot-patch emitted {(tbl_p['q_val'] < 0.05).sum()} FPs"
+
+    # 2. Mixed moderate background (150 genes, rate=0.4) + ubiquitous Gamma-Poisson (50 genes, rate=12.0, r=2)
+    #    over a localized 0.12x low-depth hole (r <= 3) * lognormal(0, 0.35): U-only (v0.15.0) emits focal FPs; Berger IUT emits 0!
+    rng2 = np.random.default_rng(709)
+    dep_low = rng2.lognormal(0.0, 0.35, size=len(c))
+    dep_low[np.linalg.norm(c - [25.0, 25.0], axis=1) <= 3.0] *= 0.12
+    dep_low = dep_low / dep_low.mean()
+    rates_mix = np.concatenate([np.full(150, 0.4), np.full(50, 12.0)])
+    mu_gp = np.outer(dep_low, rates_mix)
+    lam_gp = rng2.gamma(shape=2.0, scale=mu_gp / 2.0)
+    Xb_gp = sp.csr_matrix((rng2.poisson(lam_gp) > 0).astype(np.float32))
+    tbl_gp = find_svgs(dec, Xb_gp).table
+    assert int((tbl_gp["p_focal_gkf"] < 1e-4).sum()) == 0, f"Gamma-Poisson ubiquitous binary emitted {(tbl_gp['p_focal_gkf'] < 1e-4).sum()} focal FPs"
+    assert int((tbl_gp["q_val"] < 0.05).sum()) == 0, f"Gamma-Poisson ubiquitous binary emitted {(tbl_gp['q_val'] < 0.05).sum()} q<0.05 FPs"
+
+
+def test_binary_01_multisample_unmeasured_section_masked():
+    """Multi-sample binary focal SVG test must mask unmeasured sections cleanly without NaN or phantom focal hits."""
+    rng = np.random.default_rng(1602)
+    gx, gy = np.meshgrid(np.arange(20.0), np.arange(20.0))
+    c0 = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (400, 2))
+    c = np.vstack([c0, c0 + np.array([200.0, 0.0])])
+    sids = np.concatenate([np.zeros(400, dtype=int), np.ones(400, dtype=int)])
+    dec = SpatialComplex(c, samples=sids, device="cpu", seed=0)
+    Xb = (rng.poisson(0.5, (800, 30)) > 0).astype(np.float32)
+    Xb[400:, 0] = 0.0
+    Xb[400, 0] = 1.0
+    tbl = find_svgs(dec, sp.csr_matrix(Xb)).table
+    assert np.all(np.isfinite(tbl["p_val"])) and np.all(np.isfinite(tbl["q_val"]))
+    assert int((tbl["q_val"] < 0.05).sum()) == 0
+

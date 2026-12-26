@@ -1763,159 +1763,143 @@ class DomainModel:
         rho2 = np.zeros(G, dtype=np.float64)
 
         if use_csr_row_stream:
-            # Exact single-X_csr row-chunked 1-hop & 2-hop moments (ZERO X_csc copy at N > 5,000 -> saves >1-4 GB at 1M!)
+            # Exact unified sparse + low-rank bilinear identity for X_c = S_csr - U0 @ V:
+            # ZERO dense (blk_r, G) materialization and ZERO duplicate X_csc allocation!
             G0_csr = dec.G0.tocsr()
+            G0_T = G0_csr.T.tocsr()
+            sample_mu = np.zeros((dec.n_samples, G), dtype=np.float64)
+            H_s = np.zeros((N, dec.n_samples), dtype=np.float64)
+            for s_i, idx_s in enumerate(dec.sample_indices):
+                H_s[idx_s, s_i] = 1.0
             if isinstance(X, _NullCenteredLog1pMatrix):
-                S_base = X.S_csr[row_idx] if row_idx is not None else X.S_csr
-                W_base = X.W_int[row_idx] if row_idx is not None else X.W_int
-                if S_base.nnz > 0 and not np.all(np.isfinite(S_base.data)):
+                S_csr = (X.S_csr[row_idx] if row_idx is not None else X.S_csr).tocsr()
+                W_base = (X.W_int[row_idx] if row_idx is not None else X.W_int)
+                if S_csr.nnz > 0 and not np.all(np.isfinite(S_csr.data)):
                     raise ValueError("Count expression matrix X contains NaN or Inf values.")
-                E_g = X.E_grid
-                sample_mu = np.zeros((dec.n_samples, G), dtype=np.float64)
-                sid_arr = np.zeros(N, dtype=np.int64)
+                E_g = np.asarray(X.E_grid, dtype=np.float64)
                 for s_i, idx_s in enumerate(dec.sample_indices):
-                    sid_arr[idx_s] = s_i
                     if len(idx_s) > 0:
                         ones_s = np.ones(len(idx_s), dtype=np.float64)
-                        s_sum = np.asarray(ones_s @ S_base[idx_s], dtype=np.float64).ravel()
+                        s_sum = np.asarray(ones_s @ S_csr[idx_s], dtype=np.float64).ravel()
                         w_sum = np.asarray(ones_s @ W_base[idx_s], dtype=np.float64).ravel()
                         sample_mu[s_i] = (s_sum - w_sum @ E_g) / float(len(idx_s))
                         mu += (len(idx_s) / float(N)) * sample_mu[s_i]
-                blk_r = max(128, min(512, int(2_000_000 // max(G, 1))))
-                r_spans = [(r0, min(N, r0 + blk_r)) for r0 in range(0, N, blk_r)]
-                def _tile_moments(span):
-                    r0, r1 = span
-                    G0_b = G0_csr[r0:r1]
-                    G2_b = G0_b @ G0_csr
-                    s_blk = sid_arr[r0:r1]
-                    g0_rs = np.asarray(G0_b.sum(axis=1), dtype=np.float64).ravel()
-                    g2_rs = np.asarray(G2_b.sum(axis=1), dtype=np.float64).ravel()
-                    Xb = S_base[r0:r1].toarray().astype(np.float64) - (W_base[r0:r1] @ E_g) - sample_mu[s_blk]
-                    G0Xb = (G0_b @ S_base).toarray().astype(np.float64) - ((G0_b @ W_base) @ E_g) - g0_rs[:, None] * sample_mu[s_blk]
-                    G2Xb = (G2_b @ S_base).toarray().astype(np.float64) - ((G2_b @ W_base) @ E_g) - g2_rs[:, None] * sample_mu[s_blk]
-                    return (
-                        np.einsum("ij,ij->j", Xb, Xb),
-                        np.einsum("ij,ij->j", Xb, G0Xb),
-                        np.einsum("ij,ij->j", G0Xb, G0Xb),
-                        np.einsum("ij,ij->j", G0Xb, G2Xb),
-                    )
-                s_x2 = np.zeros(G, dtype=np.float64)
-                s_xgx = np.zeros(G, dtype=np.float64)
-                s_gx2 = np.zeros(G, dtype=np.float64)
-                s_gxg2x = np.zeros(G, dtype=np.float64)
-                for p0, p1, p2, p3 in share_out(_tile_moments, r_spans):
-                    s_x2 += p0
-                    s_xgx += p1
-                    s_gx2 += p2
-                    s_gxg2x += p3
+                U0 = sp.hstack([W_base.tocsr(), sp.csr_matrix(H_s)], format="csr") if sp.issparse(W_base) else np.hstack([np.asarray(W_base, dtype=np.float64), H_s])
+                V0 = np.vstack([E_g, sample_mu])
             elif isinstance(X, _PoissonPearsonMatrix):
                 X_base = X.X_csr[row_idx] if row_idx is not None else X.X_csr
                 if X_base.nnz > 0 and not np.all(np.isfinite(X_base.data)):
                     raise ValueError("Count expression matrix X contains NaN or Inf values.")
                 sr_u = X.s_row[row_idx] if row_idx is not None else X.s_row
                 ur_u = X.u_row[row_idx] if row_idx is not None else X.u_row
-                X_sc = sp.diags(sr_u) @ X_base
-                # Per-sample means (exact!)
-                sample_mu = np.zeros((dec.n_samples, G), dtype=np.float64)
+                S_csr = (sp.diags(sr_u) @ X_base).tocsr()
                 for s_i, idx_s in enumerate(dec.sample_indices):
-                    if len(idx_s) == 0:
-                        continue
-                    v_s = X.v_col_list[s_i if X.per_sample_pg else 0]
-                    raw_m = np.asarray(np.ones(len(idx_s), dtype=np.float64) @ X_sc[idx_s], dtype=np.float64).ravel() / float(len(idx_s))
-                    sample_mu[s_i] = raw_m - float(np.mean(ur_u[idx_s])) * v_s
-                    mu += (len(idx_s) / float(N)) * sample_mu[s_i]
-                # Precompute sample-id array & sample-centered shift vectors
-                sid_arr = np.zeros(N, dtype=np.int64)
-                for s_i, idx_s in enumerate(dec.sample_indices):
-                    sid_arr[idx_s] = s_i
-                u_c = ur_u.copy()
-                if not X.per_sample_pg or dec.n_samples == 1:
-                    v_global = X.v_col_list[0]
-                    for s_i, idx_s in enumerate(dec.sample_indices):
-                        if len(idx_s) > 0:
-                            u_c[idx_s] -= float(np.mean(ur_u[idx_s]))
-                    gu_c = np.asarray(G0_csr @ u_c, dtype=np.float64).ravel()
-                    g2u_c = np.asarray(G0_csr @ gu_c, dtype=np.float64).ravel()
-                else:
-                    v_global = None
-                s_x2 = np.zeros(G, dtype=np.float64)
-                s_xgx = np.zeros(G, dtype=np.float64)
-                s_gx2 = np.zeros(G, dtype=np.float64)
-                s_gxg2x = np.zeros(G, dtype=np.float64)
-                blk_r = max(256, min(2048, int(8_000_000 // max(G, 1))))
-                # Build row-centered sample-mean lookup for G0 @ Xc (exact!)
-                if dec.n_samples == 1:
-                    g0_ones = np.asarray(G0_csr.sum(axis=1), dtype=np.float64).ravel()
-                    g2_ones = np.asarray(G0_csr @ g0_ones, dtype=np.float64).ravel()
-                for r0 in range(0, N, blk_r):
-                    r1 = min(N, r0 + blk_r)
-                    G0_b = G0_csr[r0:r1]
-                    G2_b = G0_b @ G0_csr
-                    Xb = X_sc[r0:r1].toarray().astype(np.float64)
-                    G0Xb = (G0_b @ X_sc).toarray().astype(np.float64)
-                    G2Xb = (G2_b @ X_sc).toarray().astype(np.float64)
-                    if v_global is not None:
-                        Xb -= np.outer(ur_u[r0:r1], v_global)
-                        if dec.n_samples == 1:
-                            Xb -= sample_mu[0][None, :]
-                            G0Xb -= np.outer(gu_c[r0:r1], v_global) + np.outer(g0_ones[r0:r1], sample_mu[0] + float(np.mean(ur_u)) * v_global)
-                            G2Xb -= np.outer(g2u_c[r0:r1], v_global) + np.outer(g2_ones[r0:r1], sample_mu[0] + float(np.mean(ur_u)) * v_global)
-                        else:
-                            Xb -= sample_mu[sid_arr[r0:r1]]
-                            # For multi-sample, G0 is block-diagonal per sample so G0_b @ mean = g0_row_sum * sample_mu[s]!
-                            g0_rs = np.asarray(G0_b.sum(axis=1), dtype=np.float64).ravel()
-                            g2_rs = np.asarray(G2_b.sum(axis=1), dtype=np.float64).ravel()
-                            s_blk = sid_arr[r0:r1]
-                            u_means = np.array([float(np.mean(ur_u[idx_s])) if len(idx_s) > 0 else 0.0 for idx_s in dec.sample_indices])
-                            G0Xb -= np.outer(gu_c[r0:r1], v_global) + g0_rs[:, None] * (sample_mu[s_blk] + u_means[s_blk, None] * v_global[None, :])
-                            G2Xb -= np.outer(g2u_c[r0:r1], v_global) + g2_rs[:, None] * (sample_mu[s_blk] + u_means[s_blk, None] * v_global[None, :])
-                    else:
-                        # per_sample_pg and n_samples > 1 (block-diagonal G0)
-                        s_blk = sid_arr[r0:r1]
-                        g0_rs = np.asarray(G0_b.sum(axis=1), dtype=np.float64).ravel()
-                        g2_rs = np.asarray(G2_b.sum(axis=1), dtype=np.float64).ravel()
-                        gu_all = np.asarray(G0_b @ ur_u, dtype=np.float64).ravel()
-                        g2u_all = np.asarray(G2_b @ ur_u, dtype=np.float64).ravel()
-                        V_s = np.stack(X.v_col_list, axis=0)
-                        Xb -= ur_u[r0:r1, None] * V_s[s_blk] + sample_mu[s_blk]
-                        G0Xb -= gu_all[:, None] * V_s[s_blk] + g0_rs[:, None] * sample_mu[s_blk]
-                        G2Xb -= g2u_all[:, None] * V_s[s_blk] + g2_rs[:, None] * sample_mu[s_blk]
-                    s_x2 += np.einsum("ij,ij->j", Xb, Xb)
-                    s_xgx += np.einsum("ij,ij->j", Xb, G0Xb)
-                    s_gx2 += np.einsum("ij,ij->j", G0Xb, G0Xb)
-                    s_gxg2x += np.einsum("ij,ij->j", G0Xb, G2Xb)
-                del X_sc
-            else:
-                # Raw sparse CSR (non-count)
-                X_base = X.tocsr()[row_idx] if row_idx is not None else X.tocsr()
-                if X_base.nnz > 0 and not np.all(np.isfinite(X_base.data)):
-                    raise ValueError("Sparse expression matrix X contains NaN or Inf values.")
-                sample_mu = np.zeros((dec.n_samples, G), dtype=np.float64)
-                sid_arr = np.zeros(N, dtype=np.int64)
-                for s_i, idx_s in enumerate(dec.sample_indices):
-                    sid_arr[idx_s] = s_i
                     if len(idx_s) > 0:
-                        sample_mu[s_i] = np.asarray(np.ones(len(idx_s), dtype=np.float64) @ X_base[idx_s], dtype=np.float64).ravel() / float(len(idx_s))
+                        v_s = X.v_col_list[s_i if X.per_sample_pg else 0]
+                        raw_m = np.asarray(np.ones(len(idx_s), dtype=np.float64) @ S_csr[idx_s], dtype=np.float64).ravel() / float(len(idx_s))
+                        sample_mu[s_i] = raw_m - float(np.mean(ur_u[idx_s])) * v_s
                         mu += (len(idx_s) / float(N)) * sample_mu[s_i]
-                s_x2 = np.zeros(G, dtype=np.float64)
-                s_xgx = np.zeros(G, dtype=np.float64)
-                s_gx2 = np.zeros(G, dtype=np.float64)
-                s_gxg2x = np.zeros(G, dtype=np.float64)
-                blk_r = max(256, min(2048, int(8_000_000 // max(G, 1))))
-                for r0 in range(0, N, blk_r):
-                    r1 = min(N, r0 + blk_r)
-                    G0_b = G0_csr[r0:r1]
-                    G2_b = G0_b @ G0_csr
-                    s_blk = sid_arr[r0:r1]
-                    g0_rs = np.asarray(G0_b.sum(axis=1), dtype=np.float64).ravel()
-                    g2_rs = np.asarray(G2_b.sum(axis=1), dtype=np.float64).ravel()
-                    Xb = X_base[r0:r1].toarray().astype(np.float64) - sample_mu[s_blk]
-                    G0Xb = (G0_b @ X_base).toarray().astype(np.float64) - g0_rs[:, None] * sample_mu[s_blk]
-                    G2Xb = (G2_b @ X_base).toarray().astype(np.float64) - g2_rs[:, None] * sample_mu[s_blk]
-                    s_x2 += np.einsum("ij,ij->j", Xb, Xb)
-                    s_xgx += np.einsum("ij,ij->j", Xb, G0Xb)
-                    s_gx2 += np.einsum("ij,ij->j", G0Xb, G0Xb)
-                    s_gxg2x += np.einsum("ij,ij->j", G0Xb, G2Xb)
+                if not X.per_sample_pg or dec.n_samples == 1:
+                    U0 = np.hstack([ur_u[:, None], H_s])
+                    V0 = np.vstack([X.v_col_list[0][None, :], sample_mu])
+                else:
+                    U0 = np.hstack([H_s * ur_u[:, None], H_s])
+                    V0 = np.vstack([np.stack(X.v_col_list, axis=0), sample_mu])
+            else:
+                S_csr = (X.tocsr()[row_idx] if row_idx is not None else X.tocsr()).tocsr()
+                if S_csr.nnz > 0 and not np.all(np.isfinite(S_csr.data)):
+                    raise ValueError("Sparse expression matrix X contains NaN or Inf values.")
+                for s_i, idx_s in enumerate(dec.sample_indices):
+                    if len(idx_s) > 0:
+                        sample_mu[s_i] = np.asarray(np.ones(len(idx_s), dtype=np.float64) @ S_csr[idx_s], dtype=np.float64).ravel() / float(len(idx_s))
+                        mu += (len(idx_s) / float(N)) * sample_mu[s_i]
+                U0 = H_s
+                V0 = sample_mu
+
+            if not S_csr.has_canonical_format:
+                S_csr = S_csr.copy()
+                S_csr.sum_duplicates()
+            s_x2 = np.zeros(G, dtype=np.float64)
+            s_xgx = np.zeros(G, dtype=np.float64)
+            s_gx2 = np.zeros(G, dtype=np.float64)
+            s_gxg2x = np.zeros(G, dtype=np.float64)
+            blk_r = 2048 if N > 50_000 else 1024
+            spans = [(r0, min(N, r0 + blk_r)) for r0 in range(0, N, blk_r)]
+
+            def _sp_tile(span):
+                r0, r1 = span
+                p0, p1 = int(S_csr.indptr[r0]), int(S_csr.indptr[r1])
+                Sb = sp.csr_matrix(
+                    (S_csr.data[p0:p1], S_csr.indices[p0:p1], S_csr.indptr[r0 : r1 + 1] - p0),
+                    shape=(r1 - r0, G),
+                    copy=False,
+                )
+                G0_b = G0_csr[r0:r1]
+                G2_b = G0_b @ G0_csr
+                Y = G0_b @ S_csr
+                Z = G2_b @ S_csr
+                sd64 = np.asarray(Sb.data, dtype=np.float64)
+                yd64 = np.asarray(Y.data, dtype=np.float64)
+                return (
+                    np.bincount(Sb.indices, weights=sd64 * sd64, minlength=G).astype(np.float64, copy=False),
+                    np.asarray(Sb.multiply(Y).sum(axis=0), dtype=np.float64).ravel(),
+                    np.bincount(Y.indices, weights=yd64 * yd64, minlength=G).astype(np.float64, copy=False),
+                    np.asarray(Y.multiply(Z).sum(axis=0), dtype=np.float64).ravel(),
+                )
+
+            for p0, p1, p2, p3 in share_out(_sp_tile, spans):
+                s_x2 += p0
+                s_xgx += p1
+                s_gx2 += p2
+                s_gxg2x += p3
+
+            def _dense_gram(A, B) -> np.ndarray:
+                M = A.T @ B
+                return M.toarray().astype(np.float64) if sp.issparse(M) else np.asarray(M, dtype=np.float64)
+
+            def _proj_st(A) -> np.ndarray:
+                blks = _blocks(N)
+                if len(blks) == 1:
+                    Ad = A.toarray().astype(np.float64) if sp.issparse(A) else A
+                    return np.asarray(S_csr.T @ Ad, dtype=np.float64).T
+                def _blk_proj(b):
+                    p0, p1 = int(S_csr.indptr[b.start]), int(S_csr.indptr[b.stop])
+                    Sb = sp.csr_matrix(
+                        (S_csr.data[p0:p1], S_csr.indices[p0:p1], S_csr.indptr[b.start : b.stop + 1] - p0),
+                        shape=(b.stop - b.start, G),
+                        copy=False,
+                    )
+                    Ab = A[b].toarray().astype(np.float64) if sp.issparse(A) else A[b]
+                    return np.asarray(Sb.T @ Ab, dtype=np.float64)
+                parts = share_out(_blk_proj, blks)
+                acc_p = np.zeros_like(parts[0])
+                for pt in parts:
+                    acc_p += pt
+                return acc_p.T
+
+            P0 = _proj_st(U0)
+            G_00 = _dense_gram(U0, U0)
+            U1 = G0_csr @ U0
+            G_01 = _dense_gram(U0, U1)
+            G_11 = _dense_gram(U1, U1)
+            A1 = U1 + (G0_T @ U0)
+            del U0
+            P1 = _proj_st(A1)
+            del A1
+            G0T_U1 = G0_T @ U1
+            P2 = _proj_st(G0T_U1)
+            U2 = G0_csr @ U1
+            G_12 = _dense_gram(U1, U2)
+            del U1
+            A3 = (G0_T @ U2) + (G0_T @ G0T_U1)
+            del U2, G0T_U1
+            P3 = _proj_st(A3)
+            del A3
+            s_x2 = np.maximum(s_x2 - 2.0 * np.einsum("rg,rg->g", V0, P0) + np.einsum("rg,rg->g", V0, G_00 @ V0), 0.0)
+            s_xgx = s_xgx - np.einsum("rg,rg->g", V0, P1) + np.einsum("rg,rg->g", V0, G_01 @ V0)
+            s_gx2 = np.maximum(s_gx2 - 2.0 * np.einsum("rg,rg->g", V0, P2) + np.einsum("rg,rg->g", V0, G_11 @ V0), 0.0)
+            s_gxg2x = s_gxg2x - np.einsum("rg,rg->g", V0, P3) + np.einsum("rg,rg->g", V0, G_12 @ V0)
+            del S_csr, P0, P1, P2, P3
             var_g = s_x2 / float(N)
             rho0 = np.where(var_g > 1e-8, s_xgx / (N * var_g + 1e-12), 0.0)
             rho2 = np.where(var_g > 1e-8, s_gxg2x / np.maximum(s_gx2, 1e-12), 0.0)
@@ -3242,6 +3226,7 @@ class DomainModel:
         # Unified post-refine per-component spatial null gate across ALL samples (single- and multi-sample):
         # acts strictly on disconnected components that had 1 label before refine(), preventing fine
         # refinement from splitting detached structureless tissue while never erasing multi-domain torn pieces.
+        self.gmm = gmm
         k_raw = k_best
         domains_pre_gate = domains
         domains = self._apply_post_refine_component_gate(

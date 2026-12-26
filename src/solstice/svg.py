@@ -491,7 +491,15 @@ def find_svgs(
             P[m] = band.pvalues(Y, squares, third, testable)
 
         if zero_one:
-            spots = in_like_places(U, measured, balanced=False)
+            # Intersection-union test (Berger 1982): a binary hotspot must exceed both its exact depth-curve
+            # expectation U (blocking localized depth hot-patches) and raw binary neighbours B (blocking 1 - mu_hat(d) peaks near det -> 1).
+            B_m = np.empty(Xb.shape, dtype=np.float32)
+            for i, cells in enumerate(sections):
+                B_m[cells] = measured[i] * Xb[cells]
+            spots = np.maximum(
+                in_like_places(U, measured, balanced=False),
+                in_like_places(arrays.put(B_m), measured, balanced=False),
+            )
         else:
             S = np.empty(Xb.shape, dtype=np.float32)
             for i, cells in enumerate(sections):

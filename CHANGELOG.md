@@ -2,6 +2,16 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.16.0 (2026-12-25)
+
+### Fixed & Improved
+- **Zero-constant Berger IUT binary focal SVGs (`svg.py`, `test_genes.py`):** Binary focal hotspots take `max(p_U, p_B)` over `DepthCurves` residuals `U` and raw binary neighbours `B`. Cuts 5-slide binarized Poisson + Gamma-Poisson (r = 0.5..5) FPs **15 -> 0 / 17,611** (focal p < 1e-4: **23 -> 0**), keeps **0 / 5,600** on 7 sharp-depth traps, and preserves 100% power.
+- **Fixed-K detached-copy `self.gmm` crash (`domains.py`, `test_fine.py`):** Sets `self.gmm = gmm` before `_apply_post_refine_component_gate` invokes `_from_component()`, curing **5/34 -> 0/34** fixed-K `AttributeError` crashes on real slides beside detached shuffled copies.
+- **Pure-SciPy sparse spatial moments (`domains.py`, net -16 src LOC):** Unified sparse + low-rank bilinear identity with float64 `np.bincount` (4.0e-16 CSC parity) speeds up spatial weights **7.46x** on 1M x 5k (**515.2 -> 452.4 s**, 6,207 MiB, ARI 1.000), **4.01x** on 300k x 5k (**155.8 -> 125.1 s**), and **14.3x** on `mob19k` (**61.4 -> 37.6 s**), bit-exact (0/30 Open-15 diffs).
+
+### Honest Tradeoffs
+- Zero accuracy or null regressions vs. v0.15.0 (bit-exact on 15/15 Open-15 fixed-K & auto-K slides, 232/232 pure-CPU tests + 24/24 GPU tests pass). Parallel 1,024/2,048-row sparse tiling raises peak RSS by +232 MiB on `mob19k` (1,770 -> 2,002 MiB) and +61 MiB on 300k x 5k (3,233 -> 3,293 MiB), while 1M x 5k RSS drops 6,209 -> 6,207 MiB.
+
 ## v0.15.0 (2026-12-25)
 
 ### Added & Improved

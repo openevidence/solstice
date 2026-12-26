@@ -652,4 +652,91 @@ def test_null_centered_log1p_uses_csr_row_stream_above_5k():
     mu_r, keep_r, w_r = dm._compute_spatial_gene_weights(dec, mat_ref)
     assert np.array_equal(keep_s, keep_r)
     assert np.allclose(mu_s, mu_r, rtol=1e-12, atol=1e-12)
-    assert np.allclose(w_s, w_r, rtol=1e-12, atol=1e-12) 
+    assert np.allclose(w_s, w_r, rtol=1e-12, atol=1e-12)
+
+
+def test_post_refine_component_gate_sets_gmm_before_from_component():
+    """Fixed-K fit() must set self.gmm before _apply_post_refine_component_gate invokes _from_component() on a multi-label null component."""
+    from solstice.domains import DomainModel
+
+    rng = np.random.default_rng(715)
+    gx, gy = np.meshgrid(np.arange(16.0), np.arange(16.0))
+    c0 = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (256, 2))
+    c = np.vstack([c0, c0 + np.array([200.0, 0.0])])
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    # Component 0: 3 strong bands; Component 1: pure i.i.d. Poisson noise (null)
+    mu_mat = np.full((512, 60), 1.5)
+    mu_mat[:256][c0[:, 0] < 5.0, :15] = 6.0
+    mu_mat[:256][(c0[:, 0] >= 5.0) & (c0[:, 0] < 11.0), 15:30] = 6.0
+    mu_mat[:256][c0[:, 0] >= 11.0, 30:45] = 6.0
+    X = sp.csr_matrix(rng.poisson(mu_mat).astype(np.float32))
+
+    # Force the exact fixed-K trigger: pre_dom has 2 labels on null component 1, post_dom has 3 labels on component 1
+    dm = DomainModel(seed=0)
+    orig_gate = dm._apply_post_refine_component_gate
+
+    def _force_multi_label_null_gate(dec_g, X_g, pre_dom, post_dom, **kw):
+        pre2 = pre_dom.copy()
+        post2 = post_dom.copy()
+        pre2[256:384], pre2[384:] = 0, 1
+        post2[256:340], post2[340:420], post2[420:] = 0, 1, 2
+        return orig_gate(dec_g, X_g, pre2, post2, **kw)
+
+    dm._apply_post_refine_component_gate = _force_multi_label_null_gate
+    res = dm.fit(dec, X, n_domains=3)
+    assert hasattr(dm, "gmm") and res.domains.shape == (512,)
+
+
+def test_uncoalesced_raw_sparse_csr_above_5k_parity():
+    """Uncoalesced duplicate-entry raw sparse CSR at N > 5,000 must match coalesced CSR to <=1e-12 and 0 label diffs."""
+    from solstice.domains import DomainModel
+
+    rng = np.random.default_rng(1601)
+    gx, gy = np.meshgrid(np.arange(75.0), np.arange(74.0))
+    N, G = 5_500, 80
+    c = np.column_stack([gx.ravel()[:N], gy.ravel()[:N]]) + rng.normal(0.0, 0.05, (N, 2))
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    dom_true = (c[:, 0] >= 37.5).astype(int)
+    rows, cols, vals = [], [], []
+    for i in range(N):
+        j_pick = rng.choice(G, size=12, replace=False)
+        v = rng.uniform(0.5, 2.5, size=12)
+        if dom_true[i] == 1:
+            v[j_pick < 20] += 1.5
+        rows.append(np.full(12, i, dtype=np.int32))
+        cols.append(j_pick.astype(np.int32))
+        vals.append(v.astype(np.float64))
+    rr, cc, vv = np.concatenate(rows), np.concatenate(cols), np.concatenate(vals)
+    X_coal = sp.csr_matrix((vv, (rr, cc)), shape=(N, G))
+    X_coal.sum_duplicates()
+
+    # Construct genuinely uncoalesced split (a/2, a/2) and opposite-sign (1.5*a, -0.5*a) CSR matrices via (data, indices, indptr)
+    def _uncoalesce(M, a, b):
+        d_new = np.empty(2 * M.nnz, dtype=np.float64)
+        i_new = np.empty(2 * M.nnz, dtype=np.int32)
+        p_new = (2 * M.indptr).astype(np.int32)
+        for r in range(M.shape[0]):
+            s0, s1 = M.indptr[r], M.indptr[r + 1]
+            t0, k = 2 * s0, s1 - s0
+            d_new[t0 : t0 + k] = a * M.data[s0:s1]
+            d_new[t0 + k : t0 + 2 * k] = b * M.data[s0:s1]
+            i_new[t0 : t0 + k] = M.indices[s0:s1]
+            i_new[t0 + k : t0 + 2 * k] = M.indices[s0:s1]
+        U = sp.csr_matrix((d_new, i_new, p_new), shape=M.shape, copy=False)
+        U.has_canonical_format = False
+        return U
+
+    X_split = _uncoalesce(X_coal, 0.5, 0.5)
+    X_opp = _uncoalesce(X_coal, 1.5, -0.5)
+    assert not X_split.has_canonical_format and not X_opp.has_canonical_format
+
+    dm = DomainModel(seed=0)
+    mu0, keep0, w0 = dm._compute_spatial_gene_weights(dec, X_coal, X_csc=None)
+    for Xu in (X_split, X_opp):
+        mu1, keep1, w1 = dm._compute_spatial_gene_weights(dec, Xu, X_csc=None)
+        assert np.array_equal(keep0, keep1)
+        assert float(np.max(np.abs(mu0 - mu1))) <= 1e-12
+        assert float(np.max(np.abs(w0 - w1))) <= 1e-12
+    r0 = DomainModel(seed=0).fit(dec, X_coal, n_domains=2)
+    r1 = DomainModel(seed=0).fit(dec, X_split, n_domains=2)
+    assert int((r0.domains != r1.domains).sum()) == 0 
