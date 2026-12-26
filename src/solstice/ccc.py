@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from scipy.fft import fftfreq, irfftn, rfftfreq, rfftn
-from scipy.linalg import solve_triangular
+from scipy.linalg.blas import dtrsm
 from scipy.spatial import cKDTree
 from scipy.stats import norm, rankdata, t as student_t
 from sklearn.utils.extmath import randomized_svd
@@ -41,7 +41,7 @@ except Exception:
 
 from .canonical import acat_combine, bh_fdr, ols_orth_residual, satterthwaite_chi2_pvalue
 from .geometry import SpatialComplex
-from .coloc_m1 import compute_specific_coloc
+from .coloc_m1 import _PANEL, _coalesced, compute_specific_coloc
 
 
 @dataclass
@@ -402,6 +402,43 @@ def _draw_disjoint_reml_blocks(coords: np.ndarray, m_target: int, n_blocks: int,
     return blocks if blocks else [ord_c[:m_target]]
 
 
+def _power_tiles(V: np.ndarray, shape: tuple, indices: list, weights: list, gpu: bool):
+    """Yield full-grid periodograms, tiling only independent input columns.
+
+    A panel of real float64 grids occupies at most 16 MiB, or one grid if
+    larger. Both the point and the padded grid buffers obey this bound.
+    """
+    from .solver import cores
+
+    axes = tuple(range(-len(shape), 0))
+    size = int(np.prod(shape))
+    width = max(1, _PANEL // max(size, V.shape[0]))
+    workers = min(cores(), 4, V.shape[1])
+    for start in range(0, V.shape[1], width):
+        panel = slice(start, start + width)
+        Y = V[:, panel]
+        k = Y.shape[1]
+        if gpu:
+            x = _torch.from_numpy(np.ascontiguousarray(Y, np.float64)).cuda()
+            grid = _torch.zeros((size, k), dtype=_torch.float64, device="cuda")
+            for idx, w in zip(indices, weights):
+                grid.index_add_(0, idx, x * w[:, None])
+            F = _torch.fft.rfftn(grid.T.reshape((k,) + shape), dim=axes)
+            del x
+        else:
+            grid = np.zeros((k, size), dtype=np.float64)
+            for row, v in zip(grid, Y.T):
+                for idx, w in zip(indices, weights):
+                    row += np.bincount(idx, weights=v * w, minlength=size)
+            F = rfftn(grid.reshape((k,) + shape), axes=axes, workers=workers)
+        del grid
+        power = F.real * F.real
+        power += F.imag * F.imag
+        del F
+        yield panel, power
+        del power
+
+
 class _SingleSampleREMLSPDE:
     """Precomputed unprojected Matern-3/2 eigendecomposition (m <= 384) for exact full-nuisance Harville Woodbury REML."""
 
@@ -541,37 +578,26 @@ class _SingleSampleREMLSPDE:
                 self._spec.pop(gk, None)
 
     def quad_form_fft_batch(self, V_s: np.ndarray, ei: int) -> np.ndarray:
-        """Exact batched Parseval FFT Matern-3/2 quadratic forms v^T K(ell) v (GPU/CPU, zero irfftn)."""
+        """Individual Matern-3/2 quadratic forms by Parseval's identity."""
         self._ensure_fft()
-        khat_w = self._get_khat_w(ei)
-        V2 = V_s[:, None] if V_s.ndim == 1 else np.asarray(V_s, dtype=np.float64)
-        C = V2.shape[1]
-        g_size = int(np.prod(self._pad_shape))
+        khat = self._get_khat_w(ei)
+        V = V_s[:, None] if V_s.ndim == 1 else np.asarray(V_s, dtype=np.float64)
         ell = float(self.ell_grid[ei])
         k_dx = (1.0 + np.sqrt(3.0) * self.dx_fft / ell) * np.exp(-np.sqrt(3.0) * self.dx_fft / ell)
-        axes = tuple(range(-self.ndim, 0))
-        if C >= 2 and self.N >= 15_000 and self._ensure_gpu_fft():
-            if ei not in self._gpu_khat_w:
-                self._gpu_khat_w[ei] = _torch.from_numpy(np.ascontiguousarray(khat_w, dtype=np.float64)).cuda()
-            kw_t = self._gpu_khat_w[ei]
-            Vt = _torch.from_numpy(np.ascontiguousarray(V2, dtype=np.float64)).cuda()
-            Gb = _torch.zeros((g_size, C), dtype=_torch.float64, device="cuda")
-            for idx_t, w_t in zip(self._gpu_idx, self._gpu_w):
-                Gb.index_add_(0, idx_t, Vt * w_t[:, None])
-            Fg = _torch.fft.rfftn(Gb.T.reshape((C,) + self._pad_shape), dim=axes)
-            val_grid = _torch.sum((Fg.real * Fg.real + Fg.imag * Fg.imag) * kw_t[None, ...], dim=axes).cpu().numpy()
-            del Vt, Gb, Fg
-        else:
-            G_all = np.zeros((C, g_size), dtype=np.float64)
-            for c_i in range(C):
-                z = V2[:, c_i]
-                for idx, w in zip(self._c_idx, self._c_w):
-                    G_all[c_i] += np.bincount(idx, weights=z * w, minlength=g_size)
-            Fg = rfftn(G_all.reshape((C,) + self._pad_shape), axes=axes, workers=min(4, max(1, C)))
-            val_grid = np.sum((Fg.real * Fg.real + Fg.imag * Fg.imag) * khat_w[None, ...], axis=axes)
         w_diag = (1.0 - self._self_w2) * (1.0 - k_dx)
-        diag_corr = w_diag @ (V2 * V2)
-        return np.maximum(val_grid + diag_corr, 0.0)
+        gpu = V.shape[1] >= 2 and self.N >= 15_000 and self._ensure_gpu_fft()
+        idx, w = (self._gpu_idx, self._gpu_w) if gpu else (self._c_idx, self._c_w)
+        if gpu:
+            if ei not in self._gpu_khat_w:
+                self._gpu_khat_w[ei] = _torch.from_numpy(np.ascontiguousarray(khat, dtype=np.float64)).cuda()
+            khat = self._gpu_khat_w[ei]
+        result = np.empty(V.shape[1], dtype=np.float64)
+        axes = tuple(range(-self.ndim, 0))
+        for panel, power in _power_tiles(V, self._pad_shape, idx, w, gpu):
+            power *= khat
+            result[panel] = _torch.sum(power, dim=axes).cpu().numpy() if gpu else np.sum(power, axis=axes)
+            result[panel] += w_diag @ (V[:, panel] ** 2)
+        return np.maximum(result, 0.0)
 
     def cross_gram_fft_batch(self, V_s: np.ndarray, ei: int) -> np.ndarray:
         """Exact batched Parseval FFT Matern-3/2 cross-Gram V_s^T K(ell) V_s (K x K, PSD)."""
@@ -745,37 +771,23 @@ class _SingleSampleREMLSPDE:
         return True
 
     def spec_shell_power(self, V_s: np.ndarray) -> np.ndarray:
-        """Per-shell Hermitian power (K, n_sh) = sum_{k in b} p_k |F(splat(V_s))(k)|^2 (CPU/GPU float64 exact)."""
+        """Hermitian powers summed by radial frequency shell for each column."""
         self._ensure_spec()
         sp = self._spec
-        V2 = V_s[:, None] if V_s.ndim == 1 else np.asarray(V_s, dtype=np.float64)
-        C = V2.shape[1]
-        gsz = sp["gsz"]
-        ps = sp["pad_shape"]
-        axes = tuple(range(-sp["ndim"], 0))
-        if self.N >= 15_000 and self._ensure_spec_gpu():
-            Vt = _torch.from_numpy(np.ascontiguousarray(V2, np.float64)).cuda()
-            Gb = _torch.zeros((gsz, C), dtype=_torch.float64, device="cuda")
-            for it, wt in zip(sp["_g_idx"], sp["_g_w"]):
-                Gb.index_add_(0, it, Vt * wt[:, None])
-            Fg = _torch.fft.rfftn(Gb.T.reshape((C,) + ps), dim=axes)
-            Pf = (Fg.real * Fg.real + Fg.imag * Fg.imag).reshape(C, -1) * sp["_g_pw"][None, :]
-            out = _torch.zeros((C, sp["n_sh"]), dtype=_torch.float64, device="cuda")
-            out.index_add_(1, sp["_g_sid"], Pf)
-            res = out.cpu().numpy()
-            del Vt, Gb, Fg, Pf, out
-            return res
-        G_all = np.zeros((C, gsz), dtype=np.float64)
-        for ci in range(C):
-            z = V2[:, ci]
-            for idx, w in zip(sp["c_idx"], sp["c_w"]):
-                G_all[ci] += np.bincount(idx, weights=z * w, minlength=gsz)
-        Fg = rfftn(G_all.reshape((C,) + ps), axes=axes, workers=min(4, max(1, C)))
-        Pf = (Fg.real * Fg.real + Fg.imag * Fg.imag).reshape(C, -1) * sp["pw_flat"][None, :]
-        res = np.zeros((C, sp["n_sh"]), dtype=np.float64)
-        for ci in range(C):
-            res[ci] = np.bincount(sp["sid_flat"], weights=Pf[ci], minlength=sp["n_sh"])
-        return res
+        V = V_s[:, None] if V_s.ndim == 1 else np.asarray(V_s, dtype=np.float64)
+        gpu = self.N >= 15_000 and self._ensure_spec_gpu()
+        idx, w = (sp["_g_idx"], sp["_g_w"]) if gpu else (sp["c_idx"], sp["c_w"])
+        result = np.empty((V.shape[1], sp["n_sh"]), dtype=np.float64)
+        for panel, power in _power_tiles(V, sp["pad_shape"], idx, w, gpu):
+            power = power.reshape(power.shape[0], -1)
+            if gpu:
+                out = _torch.zeros((power.shape[0], sp["n_sh"]), dtype=_torch.float64, device="cuda")
+                out.index_add_(1, sp["_g_sid"], power * sp["_g_pw"])
+                result[panel] = out.cpu().numpy()
+            else:
+                for row, p in zip(result[panel], power):
+                    row[:] = np.bincount(sp["sid_flat"], weights=p * sp["pw_flat"], minlength=sp["n_sh"])
+        return result
 
     def spec_excess_phi(self, E_s: np.ndarray, mask_s: np.ndarray | None = None, mask_stats=None) -> np.ndarray:
         """Exact i!=j excess isotropic PSD phi_exc (K, n_sh) normalized by macroscopic low-pass density."""
@@ -804,11 +816,13 @@ class _SingleSampleREMLSPDE:
         if is_masked and int(np.sum(mask_s)) < 32:
             K = 1 if E_s.ndim == 1 else E_s.shape[1]
             return np.zeros(K, dtype=np.float64)
-        Pz = self.spec_shell_power(z_s)[0] / float(sp["gsz"])
-        if pz_out is not None:
-            pz_out.append(Pz)
+        power = self.spec_shell_power(z_s) / float(sp["gsz"])
         phi_exc = self.spec_excess_phi(E_s, mask_s=(mask_s if is_masked else None))
-        return phi_exc @ Pz
+        if power.shape[0] != 1:
+            return np.einsum("ij,ij->i", phi_exc, power)
+        if pz_out is not None:
+            pz_out.append(power[0])
+        return phi_exc @ power[0]
 
     def spec_cross_gram(self, E_s: np.ndarray, Pz_norm: np.ndarray, mask_s: np.ndarray | None = None) -> np.ndarray:
         """PSD full-N cross-column spatial covariance Gram (K x K) weighted by normalized z shell energy."""
@@ -912,67 +926,34 @@ class _SingleSampleREMLSPDE:
         WtY = W0.T @ Ys
         sig2_0 = np.maximum(y_n2 - np.sum(WtY * WtY, axis=0), 1e-18) / m_eff
         nll_0 = m_eff * np.log(sig2_0)
-        h2_pos = self.h2_grid[1:]
-
-        for ei in range(n_ell):
-            nll_2d[ei, 0] = nll_0
-            sig2_2d[ei, 0] = sig2_0
-            inv_d, UWi_T, L_b, ld_q, valid = factored["entries"][ei]
+        nll_2d[:, 0] = nll_0
+        sig2_2d[:, 0] = sig2_0
+        for ei, (inv_d, UWi_T, L_b, ld_q, valid) in enumerate(factored["entries"]):
+            # Invalid factors may have no useful numerical contents.
+            # Leave their likelihoods at infinity, with zero variance.
+            keep = np.flatnonzero(valid)
             UY = self._eig_U[ei].T @ Ys
-            yViY = inv_d @ (UY * UY)
-            rhs = np.matmul(UWi_T, UY[None, :, :])
-            for hi in range(len(h2_pos)):
-                if not valid[hi]:
-                    continue
-                sol_v = solve_triangular(L_b[hi], rhs[hi], lower=True, check_finite=False)
-                quad = np.maximum(yViY[hi] - np.sum(sol_v * sol_v, axis=0), 1e-18)
-                sig2 = quad / m_eff
-                nll_2d[ei, hi + 1] = float(ld_q[hi]) + m_eff * np.log(sig2)
-                sig2_2d[ei, hi + 1] = sig2
+            active = slice(None) if len(keep) == len(valid) else keep
+            yViY = inv_d[active] @ (UY * UY)
+            r = UWi_T.shape[1]
+            rhs = (UWi_T[active].reshape(len(keep) * r, m) @ UY).reshape(len(keep), r, K)
+            for i, h in enumerate(keep):
+                # Solve L @ R = rhs on transposed, Fortran-contiguous views.
+                rhs[i] = dtrsm(1.0, L_b[h].T, rhs[i].T, side=1, overwrite_b=1).T
+            quad = np.maximum(yViY - np.einsum("hrk,hrk->hk", rhs, rhs), 1e-18)
+            sig2 = quad / m_eff
+            sig2_2d[ei, keep + 1] = sig2
+            nll_2d[ei, keep + 1] = ld_q[keep, None] + m_eff * np.log(sig2)
         return nll_2d, sig2_2d, m_eff
 
     def fit_reml_profile_sub(
         self, Y_sub: np.ndarray, W0: np.ndarray, factored: dict | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Exact Harville (1974) Woodbury profile-REML on subsample Y_sub (m, K) with orthonormal nuisance W0 (m, r)."""
-        if factored is None:
-            factored = self.factor_nuisance(W0)
-        W0 = factored["W0"]
-        Ys = Y_sub[:, None] if Y_sub.ndim == 1 else np.asarray(Y_sub, dtype=np.float64)
-        m, K = Ys.shape
-        m_eff = float(max(m - factored["rk"], 1))
-        n_ell = len(self.ell_grid)
-        nll_e = np.full((n_ell, K), np.inf, dtype=np.float64)
-        h2_e = np.zeros((n_ell, K), dtype=np.float64)
-        sig2_e = np.zeros((n_ell, K), dtype=np.float64)
-
-        y_n2 = np.sum(Ys * Ys, axis=0)
-        WtY = W0.T @ Ys
-        sig2_0 = np.maximum(y_n2 - np.sum(WtY * WtY, axis=0), 1e-18) / m_eff
-        nll_0 = m_eff * np.log(sig2_0)
-        h2_pos = self.h2_grid[1:]
-
-        for ei in range(n_ell):
-            nll_e[ei] = nll_0
-            sig2_e[ei] = sig2_0
-            inv_d, UWi_T, L_b, ld_q, valid = factored["entries"][ei]
-            UY = self._eig_U[ei].T @ Ys  # (m, K)
-            UY2 = UY * UY
-            yViY = inv_d @ UY2  # (H, K)
-            rhs = np.matmul(UWi_T, UY[None, :, :])  # (H, r, K)
-            for hi in range(len(h2_pos)):
-                if not valid[hi]:
-                    continue
-                sol = solve_triangular(L_b[hi], rhs[hi], lower=True, check_finite=False)
-                quad = np.maximum(yViY[hi] - np.sum(sol * sol, axis=0), 1e-18)
-                sig2 = quad / m_eff
-                nll = float(ld_q[hi]) + m_eff * np.log(sig2)
-                imp = nll < nll_e[ei]
-                if np.any(imp):
-                    nll_e[ei, imp] = nll[imp]
-                    h2_e[ei, imp] = float(h2_pos[hi])
-                    sig2_e[ei, imp] = sig2[imp]
-        return nll_e, h2_e, sig2_e
+        nll, sigma2, _ = self.fit_reml_2d_sub(Y_sub, W0, factored)
+        hi = np.argmin(nll, axis=1)
+        ix = (np.arange(len(self.ell_grid))[:, None], hi, np.arange(hi.shape[1])[None, :])
+        return nll[ix], self.h2_grid[hi], sigma2[ix]
 
 
 class _MultiSampleREMLFFT:
@@ -1015,7 +996,8 @@ class _MultiSampleREMLFFT:
         self._w_fact_cache: dict[tuple[int, int, tuple], tuple] = {}
 
     def _get_inv_sqrt_d(self, lam_spde: float) -> np.ndarray:
-        key = round(float(lam_spde) / max(float(self.dec.h0), 1e-30), 8)
+        # An exact scale identifies both this normalizer and the solver factor.
+        key = float(lam_spde)
         if key not in self._inv_sqrt_d_cache:
             if self._Zh is None:
                 rng_h = np.random.default_rng(self._seed + 1909)
@@ -1142,32 +1124,32 @@ class _MultiSampleREMLFFT:
         W_reml_subs: list[np.ndarray] | None = None,
         diag_out: dict | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        # One instrument shared by all targets, or one per target. In the latter
+        # case a column is a whole independent test, not a joint regression.
         z = np.asarray(z, dtype=np.float64)
         Y2 = Y_mat[:, None].astype(np.float64) if Y_mat.ndim == 1 else np.asarray(Y_mat, dtype=np.float64)
         K = Y2.shape[1]
+        shared = z.ndim == 1
+        if not shared and (z.shape != Y2.shape or return_q_cache is not None or diag_out is not None):
+            raise ValueError("Paired instruments must match the targets and cannot use shared-instrument diagnostics.")
+        Z = z[:, None] if shared else z
+        z_eff = Z if mask is None else Z * np.asarray(mask, dtype=np.float64)[:, None]
+        if not np.isfinite(z_eff).all():
+            raise ValueError("Instruments and masks must be finite.")
+        zz = np.sum(z_eff * z_eff, axis=0)
+        if not np.any(zz > 1e-15):
+            return np.zeros(K), np.ones(K), np.ones(K), np.zeros(K)
+        zTy = z_eff[:, 0] @ Y2 if shared else np.sum(z_eff * Y2, axis=0)
+        betas = np.divide(zTy, zz, out=np.zeros(K), where=zz > 1e-15)
+        E = Y2 - Z * betas
         if mask is not None:
-            m = np.asarray(mask, dtype=np.float64)
-            z_eff = z * m
-            zz = float(np.dot(z_eff, z_eff))
-            if zz <= 1e-15:
-                return np.zeros(K), np.ones(K), np.ones(K), np.zeros(K)
-            zTy = z_eff @ Y2
-            betas = zTy / zz
-            E = (Y2 - z[:, None] * betas[None, :]) * m[:, None]
-        else:
-            z_eff = z
-            zz = float(np.dot(z, z))
-            if zz <= 1e-15:
-                return np.zeros(K), np.ones(K), np.ones(K), np.zeros(K)
-            zTy = z @ Y2
-            betas = zTy / zz
-            E = Y2 - z[:, None] * betas[None, :]
-
-        S = z_eff[:, None] * E
+            E *= np.asarray(mask, dtype=np.float64)[:, None]
+        S = z_eff * E
         S2 = S * S
         var_hw = np.sum(S2, axis=0)
         df_eff = np.maximum((var_hw ** 2) / np.maximum(np.sum(S2 * S2, axis=0), 1e-30), 2.0)
 
+        del S2
         W_use = W_reml if W_reml is not None else self._W_geo_default
         Y_src = Y_reml_full if Y_reml_full is not None else Y2
         Y_src2 = Y_src[:, None] if Y_src.ndim == 1 else np.asarray(Y_src, dtype=np.float64)
@@ -1178,8 +1160,8 @@ class _MultiSampleREMLFFT:
 
         for s_i, (eng, idx_s) in enumerate(zip(self.engines, self.dec.sample_indices)):
             zs = z_eff[idx_s]
-            zz_s = float(np.dot(zs, zs))
-            if zz_s <= 1e-15:
+            zz_s = np.sum(zs * zs, axis=0)
+            if not np.any(zz_s > 1e-15):
                 continue
             Es = E[idx_s]
             n_s = float(np.sum(mask[idx_s])) if mask is not None else float(len(idx_s))
@@ -1191,63 +1173,76 @@ class _MultiSampleREMLFFT:
             Y_subs_b = []
             for eb in blks_s[:n_use]:
                 g_sub = idx_s[eb.sub_idx]
-                Y_subs_b.append(Y_src2[g_sub] - z[g_sub, None] * betas[None, :] if include_z_in_reml else Y_src2[g_sub])
+                Y_subs_b.append(Y_src2[g_sub] - Z[g_sub] * betas[None, :] if include_z_in_reml else Y_src2[g_sub])
             facts_b = self._get_block_factors(s_i, W_use, W_subs_override=ws_ov)
             reml_fits = self._fit_composite_sample(s_i, Y_subs_b, facts_b)
 
-            # Collect all ell indices entering any column's 95% composite profile-REML CI
+            # Only columns whose restricted-likelihood interval actually
+            # contains ell need a spatial quadratic form there. Group them
+            # by ell so one graph factorization serves every active contrast.
             needed_eis: set[int] = set()
-            ci_entries_by_j: list[list[tuple[int, float, float]]] = [[] for _ in range(K)]
+            vmax = var_ys * zz_s
             for nll_e, h2_e, sig2_e, ci_thr in reml_fits:
-                for j in range(K):
-                    nmin = float(np.min(nll_e[:, j]))
-                    in_ci = np.where(nll_e[:, j] <= nmin + ci_thr)[0]
-                    for ei_raw in in_ci:
-                        ei = int(ei_raw)
-                        h2v = float(h2_e[ei, j])
-                        s2v = float(sig2_e[ei, j])
-                        ci_entries_by_j[j].append((ei, h2v, s2v))
-                        if h2v > 1e-6:
-                            needed_eis.add(ei)
-
-            # Heteroskedastic locally-smoothed residual envelope (computed once per test_batch at 4*h0)
-            q_het_map: dict[int, np.ndarray] = {}
-            if needed_eis:
-                Es2 = Es * Es
+                in_ci = nll_e <= np.min(nll_e, axis=0, keepdims=True) + ci_thr
+                correlated = in_ci & (h2_e > 1e-6) & (zz_s > 1e-15)
+                v_scale = np.maximum(var_ys, sig2_e)
+                vmax = np.maximum(vmax, np.max(np.where(in_ci & ~correlated, v_scale * zz_s, 0.0), axis=0))
+                active = np.flatnonzero(np.any(correlated, axis=0))
+                if not len(active):
+                    continue
+                Es2 = Es[:, active] ** 2
                 mean_e2 = np.maximum(np.mean(Es2, axis=0, keepdims=True), 1e-12)
                 lam_env = 4.0 * eng.h0
                 env_tol = max(self._spde_tol, 2e-3)
                 if self.dec.n_samples == 1:
                     env = self.dec.solve_resolvent(Es2, lam_env, tol=env_tol)
                 else:
-                    E_full = np.zeros((self.dec.N, K), dtype=np.float64)
+                    E_full = np.zeros((self.dec.N, len(active)), dtype=np.float64)
                     E_full[idx_s] = Es2
                     env = self.dec.solve_resolvent(E_full, lam_env, tol=env_tol)[idx_s]
                 sig_loc = np.sqrt(np.maximum(env, 0.10 * mean_e2))
                 rms_loc = np.sqrt(np.maximum(np.mean(sig_loc * sig_loc, axis=0, keepdims=True), 1e-12))
-                V_het = zs[:, None] * (sig_loc / rms_loc)
-                for ei in sorted(needed_eis):
-                    ck = (s_i, ei)
-                    if ck not in q_cache_hom:
-                        V_all = np.hstack([zs[:, None], V_het])
-                        qs = self._quad_form_dispatch(s_i, eng, V_all, ei)
-                        q_cache_hom[ck] = float(qs[0])
-                        q_het_map[ei] = qs[1:]
-                    else:
-                        q_het_map[ei] = self._quad_form_dispatch(s_i, eng, V_het, ei)
+                V_het = (zs if shared else zs[:, active]) * (sig_loc / rms_loc)
+                del sig_loc, env, Es2
+                eis = [int(e) for e in np.flatnonzero(np.any(correlated, axis=1))]
+                needed_eis.update(eis)
 
-            for j in range(K):
-                vmax = float(var_ys[j]) * zz_s
-                for ei, h2, s2_raw in ci_entries_by_j[j]:
-                    v_scale = max(float(var_ys[j]), s2_raw)
-                    if h2 <= 1e-6:
-                        vv = v_scale * zz_s
+                def variance_at(ei: int):
+                    use = correlated[ei, active]
+                    js = active[use]
+                    ck = (s_i, ei)
+                    if shared and ck in q_cache_hom:
+                        q_hom = q_cache_hom[ck]
+                        q_het = self._quad_form_dispatch(s_i, eng, V_het[:, use], ei)
                     else:
-                        q_eff = max(q_cache_hom[(s_i, ei)], float(q_het_map[ei][j]))
-                        vv = v_scale * (h2 * q_eff + (1.0 - h2) * zz_s)
-                    if vv > vmax:
-                        vmax = vv
-                var_reml[j] += vmax
+                        hom = zs if shared else zs[:, js]
+                        panel = np.hstack([hom, V_het[:, use]])
+                        qs = self._quad_form_dispatch(s_i, eng, panel, ei)
+                        q_hom, q_het = qs[:hom.shape[1]], qs[hom.shape[1]:]
+                        if shared:
+                            q_cache_hom[ck] = float(q_hom[0])
+                    h = h2_e[ei, js]
+                    white = zz_s if shared else zz_s[js]
+                    vv = v_scale[ei, js] * (h * np.maximum(q_hom, q_het) + (1.0 - h) * white)
+                    return js, vv
+
+                if not shared and self.dec.smoother.direct:
+                    # Each direct factor belongs to a distinct length. Warm
+                    # normalizers first, before concurrent read-only solves.
+                    from .solver import share_out
+                    for ei in eis:
+                        self._get_inv_sqrt_d(float(eng.ell_grid[ei]) * eng.lam_spde_scale)
+                    # Budget the plain and heteroskedastic contrast panels
+                    # across all simultaneous full-graph solves. A single
+                    # large solve already parallelizes over its columns.
+                    max_cols = 2 * int(np.max(np.sum(correlated, axis=1)))
+                    crew = max(1, _PANEL // (self.dec.N * max_cols))
+                    variances = share_out(variance_at, eis, crew=crew)
+                else:
+                    variances = map(variance_at, eis)
+                for js, vv in variances:
+                    vmax[js] = np.maximum(vmax[js], vv)
+            var_reml += np.where(zz_s > 1e-15, vmax, 0.0)
             if diag_out is not None and K >= 2 and needed_eis:
                 best_ei_s = max(needed_eis, key=lambda ei_k: max(float(np.mean(he[ei_k])) for _, he, _, _ in reml_fits))
                 reml_ell_stars.append((s_i, int(best_ei_s)))
@@ -1326,6 +1321,9 @@ class _MultiSampleREMLFFT:
             else:
                 diag_out["R_signed"] = np.ones((K, K), dtype=np.float64)
                 diag_out["R_abs"] = np.ones((K, K), dtype=np.float64)
+        if not shared:
+            zero = zz <= 1e-15
+            z_stats[zero], p_two[zero], p_pos[zero] = 0.0, 1.0, 1.0
         return z_stats, p_two, p_pos, betas
 
     def score_test_pool_acat(
@@ -1709,6 +1707,7 @@ def find_signaling(
     any_untargeted = any(p["targets"] is None for p in parsed)
     need_transcriptome = prior_free or any_untargeted
     is_sp = sp.issparse(X)
+    X = _coalesced(X)
     use_sparse_mf = bool(is_sp and (N * G > 6.4e7))
     X_csc = X.tocsc() if is_sp else None
     X_csr = X.tocsr() if use_sparse_mf else None

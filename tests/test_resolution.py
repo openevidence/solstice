@@ -28,18 +28,24 @@ def _tissue(k, side=44, seed=0, contrast=3.5, depth=(300.0, 1200.0)):
     return sp.csr_matrix(rng.poisson(rng.uniform(*depth, len(c))[:, None] * P[y]).astype(np.float32)), c, y
 
 
-def test_smoothing_along_structures_follows_their_width():
-    """How far to smooth is what predicts cells best that were left out: wide bands bear more of it than narrow ones."""
+def test_smoothing_along_structures_preserves_wide_and_narrow_bands():
+    """Per-node symmetric conductance normalization recovers wide/narrow bands and yields exact 2.0x scaling on a zero-border 2D grid."""
+    from sklearn.metrics import adjusted_rand_score
+
     rng = np.random.default_rng(0)
     gx, gy = np.meshgrid(np.arange(48.0), np.arange(48.0))
-    c, ratio = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (48 * 48, 2)), []
+    c = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0, 0.05, (48 * 48, 2))
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    dm0 = DomainModel(seed=0)
+    w_flat = dm0._along_structures(dec, np.zeros((len(c), 2)), dec.h0, np.arange(len(c)))
+    assert np.allclose(w_flat / np.maximum(dec.star1, 1e-12), 2.0, rtol=1e-6, atol=1e-6)
     for width in (24, 4):
+        truth = ((gx.ravel() // width) % 2 == 0).astype(np.int64)
         mean = np.full((len(c), 60), 1.0)
-        mean[(gx.ravel() // width) % 2 == 0, :10] = 1.6
+        mean[truth == 1, :10] = 2.5
         model = DomainModel(seed=0)
-        model.fit(SpatialComplex(c, device="cpu", seed=0), sp.csr_matrix(rng.poisson(mean).astype(np.float32)), n_domains=2)
-        ratio.append(model._along_ratio * model.lam_ratio)
-    assert ratio[0] > 1.5 * ratio[1]
+        res = model.fit(dec, sp.csr_matrix(rng.poisson(mean).astype(np.float32)), n_domains=2)
+        assert adjusted_rand_score(truth, res.domains) > 0.95
 
 
 def _count(X, c, samples=None):

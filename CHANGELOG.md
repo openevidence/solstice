@@ -2,6 +2,22 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.15.0 (2026-12-25)
+
+### Added & Improved
+- **Per-node dimension-ratio conductance scaling (`src/solstice/domains.py`):** Replaces `_select_along_ratio` with per-node symmetric conductance normalization and dimensionless dimension-ratio scaling d/(d - 1) (2.0x in 2D / 1.5x in 3D on flat interiors; ~3.95x along 2D borders), ensuring `fit()` and `transform()` share the identical scale-invariant operator.
+- **Non-cortex & held-out cortex accuracy gains:** Flips Allen-18 non-cortex MERFISH vs. BANKSY from **7W/11L -> 11W/7L** (**0.3146 -> 0.3548** fK ARI, +4.02 pp vs. v0.14.0, +2.64 pp vs. BANKSY 0.3284; Allen-16 0.3389 -> **0.3574**). Lifts held-out DLPFC-5 fixed-K (**0.5256 -> 0.5479**) and auto-K (**0.4852 -> 0.5318**, |dK| **1.20 -> 0.60**).
+- **Spatial coherence (PAS) gains:** Cuts non-cortex Visium fixed-K PAS **2.4x** (**0.0788 -> 0.0332**; prostate **0.1084 -> 0.0204**, ovarian 0.0535 -> **0.0449**, posterior brain **0.0745 -> 0.0343**), `mob19k` PAS **0.0528 -> 0.0337**, Allen-18 PAS **0.0454 -> 0.0399** fK / **0.0440 -> 0.0389** aK, and Open-15 PAS **0.0172 -> 0.0146** fK / **0.0156 -> 0.0142** aK.
+- **Batched CCC & tiled nuisance projections (`src/solstice/ccc.py`, `src/solstice/coloc_m1.py`, `tests/test_projection.py`):** Shares exact REML and spatial quadratic forms across contrasts, streams normalized nuisance projections in symmetric tiles, bounds spectral workspaces, and coalesces duplicate CSR entries before conversion.
+- **CCC speed, memory & exactness:** Speeds up `compute_specific_coloc` **6.79x** at 30 pairs and **5.65x** at 200 pairs (**1.20x** full workflow, 0 q-flips across 7 full Visium slides, 556/560 planted TP), cuts 3D 128^3 x 128 RAM **7,926 -> 678 MiB** CPU and **7,294 -> 60 MiB** CUDA, and eliminates uncoalesced CSR q error (**0.02663 -> 0**).
+- **Binary 0/1 & megascale speed/RAM (`src/solstice/domains.py`):** Adds fused parallel Numba CSR kernels for `_BinaryCloglogMatrix`, parallel IV fitting, row-sliced `_held_out_projections`, duplicate-CSC removal above N = 5,000, and active parallel CSR row-streaming for `_NullCenteredLog1pMatrix` spatial moments.
+- **Measured domain speedups & RAM cuts (fresh paired subprocesses):** Binary 6k fK drops **106.2 -> 35.9 s** (**2.96x** faster, -313 MiB), binary 6k aK drops **131.7 -> 73.1 s** (-351 MiB; K 7 -> 9, PAS 0.018 -> 0.026), `mob19k` drops **91.5 -> 58.1 s** (-83 MiB), 300k x 5k drops **149.6 -> 129.2 s** & **3,588 -> 3,211 MiB** (ARI 1.000), and L4 full-15 drops **932.9 -> 576.7 s** (**1.62x**).
+
+### Disclosed Tradeoffs & Open Constants (Paired Against v0.14.0)
+- **Open-15 & thinning trades:** Open-15 fK mean ARI shifts **0.6519 -> 0.6397** (median rises **0.6456 -> 0.6459**; SDMBench-8 **0.6864 -> 0.6932**), aK shifts **0.6027 -> 0.5974** (SDMBench-8 median **0.6777**, |dK| holds **1.20**); 5-slide 3x-thinning auto-K rises **0.6768 -> 0.7125** (+3.6 pp), while single-draw 151672 shifts **0.849 -> 0.707**.
+- **CCC & binary auto-K tradeoffs:** Isolated `coloc_m1` shell FFT can be up to 1.41x slower, `coloc_m1` peak RSS rises up to +74 MiB timed (+234 MiB direct-LU stress), and binary 6k aK steps K 7 -> 9 (higher wall on some hosts).
+- **Nulls, tests & open constants (18 open targets, 0 added):** 230 passed, 3 skipped pure CPU `pytest` + 24 passed L4 GPU tests; 0/15 5-seed flips, 0/15 `transform()` diffs, 0/24 `osmFISH` row+gene shuffles, 1/3,000 -> 1/3,000 binarized real-depth Poisson SVGs, 1k/10k/30k/60k discs all K = 1, `niche20 = 1.000`, `thin2cell = 1.000`, `mixed = 0.920`.
+
 ## v0.14.0 (2026-12-25)
 
 ### Added

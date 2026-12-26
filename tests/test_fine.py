@@ -587,3 +587,69 @@ def test_fine_small_niche_apart_loop_blocks_detached_pocket():
     # Detached dissolved pocket must fall back to background 0, NOT jump across space to disconnected small niche 2!
     assert int((z2[pocket_small] == 2).sum()) == len(pocket_small)
     assert int((z2[pocket_dissolve] == 2).sum()) == 0
+
+
+def test_along_structures_dimension_ratio_scaling_2d_and_3d():
+    """Per-node symmetric conductance normalization scales by d/(d-1) (2.0 in 2D, 1.5 in 3D) and is scale-invariant."""
+    from solstice.domains import DomainModel
+
+    rng = np.random.default_rng(705)
+    dm = DomainModel(seed=0)
+
+    # 2D check: 1e-3 coordinate scale invariance + d/(d-1) = 2.0 scaling
+    gx, gy = np.meshgrid(np.arange(16.0), np.arange(16.0))
+    c2 = np.column_stack([gx.ravel(), gy.ravel()]) + rng.normal(0.0, 0.05, (256, 2))
+    dec2 = SpatialComplex(c2, device="cpu", seed=0)
+    u2 = np.column_stack([(c2[:, 0] >= 8.0).astype(float), np.sin(c2[:, 1] / 3.0)])
+    w2 = dm._along_structures(dec2, u2, dec2.h0, np.arange(256))
+    dec2s = SpatialComplex(c2 * 1e-3, device="cpu", seed=0)
+    w2s = dm._along_structures(dec2s, u2, dec2s.h0, np.arange(256))
+    assert np.allclose(w2 / np.maximum(dec2.star1, 1e-12), w2s / np.maximum(dec2s.star1, 1e-12), rtol=1e-6, atol=1e-6)
+    ratio2 = float(np.sum(w2)) / float(np.sum(dec2.star1))
+    assert 1.8 < ratio2 < 2.2, f"Unexpected 2D dimension-ratio conductance ratio: {ratio2}"
+
+    # 3D check: 1e-3 coordinate scale invariance + d/(d-1) = 1.5 scaling
+    g3x, g3y, g3z = np.meshgrid(np.arange(6.0), np.arange(6.0), np.arange(6.0))
+    c3 = np.column_stack([g3x.ravel(), g3y.ravel(), g3z.ravel()]) + rng.normal(0.0, 0.05, (216, 3))
+    dec3 = SpatialComplex(c3, device="cpu", seed=0)
+    u3 = np.column_stack([(c3[:, 0] >= 3.0).astype(float), np.sin(c3[:, 1] / 2.0)])
+    w3 = dm._along_structures(dec3, u3, dec3.h0, np.arange(216))
+    dec3s = SpatialComplex(c3 * 1e-3, device="cpu", seed=0)
+    w3s = dm._along_structures(dec3s, u3, dec3s.h0, np.arange(216))
+    assert np.allclose(w3 / np.maximum(dec3.star1, 1e-12), w3s / np.maximum(dec3s.star1, 1e-12), rtol=1e-6, atol=1e-6)
+    ratio3 = float(np.sum(w3)) / float(np.sum(dec3.star1))
+    assert 1.35 < ratio3 < 1.65, f"Unexpected 3D dimension-ratio conductance ratio: {ratio3}"
+
+
+def test_null_centered_log1p_uses_csr_row_stream_above_5k():
+    """Above N=5,000, _compute_spatial_gene_weights must use the CSR row-streaming path (0 dense_col_chunk calls) and match S_csc to 1e-12."""
+    from solstice.domains import DomainModel, _NullCenteredLog1pMatrix
+
+    rng = np.random.default_rng(711)
+    gx, gy = np.meshgrid(np.arange(72.0), np.arange(73.0))
+    N, G = 5200, 40
+    c = np.column_stack([gx.ravel()[:N], gy.ravel()[:N]]) + rng.normal(0.0, 0.05, (N, 2))
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    mu_mat = np.full((N, G), 1.5)
+    mu_mat[c[:, 0] >= 36.0, :10] = 4.0
+    X_raw = sp.csr_matrix(rng.poisson(mu_mat).astype(np.float32))
+
+    mat_stream = _NullCenteredLog1pMatrix(X_raw, dec.sample_indices)
+    assert mat_stream.S_csc is None
+    called = [0]
+
+    def _forbid_dcc(*args, **kwargs):
+        called[0] += 1
+        raise AssertionError("dense_col_chunk should not be called for _NullCenteredLog1pMatrix at N > 5,000")
+
+    mat_stream.dense_col_chunk = _forbid_dcc
+    dm = DomainModel(seed=0)
+    mu_s, keep_s, w_s = dm._compute_spatial_gene_weights(dec, mat_stream)
+    assert called[0] == 0
+
+    mat_ref = _NullCenteredLog1pMatrix(X_raw, dec.sample_indices)
+    mat_ref.S_csc = mat_ref.X_csc = mat_ref.S_csr.tocsc()
+    mu_r, keep_r, w_r = dm._compute_spatial_gene_weights(dec, mat_ref)
+    assert np.array_equal(keep_s, keep_r)
+    assert np.allclose(mu_s, mu_r, rtol=1e-12, atol=1e-12)
+    assert np.allclose(w_s, w_r, rtol=1e-12, atol=1e-12) 

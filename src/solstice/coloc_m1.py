@@ -1,10 +1,11 @@
 """M1: Exposure-annihilated, transcriptome-partialized specific colocalization.
 
 Computes leave-two-out precision-whitened spatial colocalization scores and
-exact B=3 composite REML calibrated p-values. For <= 512 background genes,
-uses exact Cholesky P = I - U_ex U_ex^T with exact diag(P W P); above 512
-genes, uses matrix-free Block-CG for P = v (v I + A A^T)^{-1} paired with
-32 order-invariant canonical-order Rademacher probes for diag(P W P).
+composite REML calibrated p-values. The same precision is computed via a
+small gene-space Cholesky, a small cell-space Cholesky, or a matrix-free
+iterative solve. The gene-space computation has an exact operator diagonal;
+the cell-space computation is exact at contact distance. Other diagonals
+use 32 canonical-order Rademacher probes.
 """
 from __future__ import annotations
 
@@ -15,6 +16,21 @@ from scipy.stats import norm
 from .canonical import acat_combine, bh_fdr, is_raw_integer_counts, recover_exact_counts as _canonical_recover_counts
 from .canonical import canonical_cell_order
 from .geometry import SpatialComplex
+
+
+def _coalesced(X):
+    """Use the value at each coordinate, not its individual summands.
+
+    Combine repeated entries before count recovery, rounding or scaling.
+    Borrow ordinary compressed matrices and never rewrite caller storage.
+    """
+    if sp.issparse(X):
+        if X.format not in ("csr", "csc"):
+            X = X.tocsr()
+        if not X.has_canonical_format:
+            X = X.copy()
+            X.sum_duplicates()
+    return X
 
 
 def recover_exact_counts(X: np.ndarray | sp.spmatrix) -> tuple[sp.csr_matrix | None, str]:
@@ -28,6 +44,7 @@ def recover_exact_counts(X: np.ndarray | sp.spmatrix) -> tuple[sp.csr_matrix | N
     N, G = X.shape
     if N == 0 or G == 0:
         return None, "empty"
+    X = _coalesced(X)
     if is_raw_integer_counts(X):
         Xc = X.tocsr() if sp.issparse(X) else sp.csr_matrix(np.rint(np.asarray(X)).astype(np.float32))
         if Xc.nnz == 0:
@@ -35,7 +52,7 @@ def recover_exact_counts(X: np.ndarray | sp.spmatrix) -> tuple[sp.csr_matrix | N
         tag = "raw_int" if np.issubdtype(X.dtype, np.integer) else "raw_float_int"
         if Xc.dtype != np.float32:
             Xc = sp.csr_matrix((np.rint(Xc.data).astype(np.float32), Xc.indices.copy(), Xc.indptr.copy()), shape=Xc.shape)
-        Xc.eliminate_zeros()
+        # Explicit zeros need no pruning; Xc may be the caller’s own CSR.
         return Xc, tag
     # Fast prefix guard (512 rows) against negative, non-finite, or binary 0/1 matrices
     n_pr = min(N, 512)
@@ -80,6 +97,159 @@ def exposure_annihilator(q: np.ndarray, b: np.ndarray, anchor: int | None = None
     return a
 
 
+# A CPU/GPU workspace tile holds 16 MiB of double-precision values. This
+# controls memory traffic only; every column participates in every solve.
+_PANEL = 2 ** 21
+
+
+def _projected_norms(X, d_inv: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Squared norms before and after removing the unit vector q.
+
+    Sparse norm differences cost O(nnz). If subtraction loses even the
+    leading bit, use the centered vectors themselves, as for dense input.
+    The two evaluations agree algebraically, including zero-exposure rows.
+    """
+    n, g = X.shape
+    if sp.issparse(X):
+        # Bound scratch by stored entries, not by matrix dimensions. Slice
+        # before casting or squaring: neither temporary covers all of X.
+        X = X.tocsr()
+        ends = np.searchsorted(X.indptr, np.arange(_PANEL, X.nnz, _PANEL))
+        cuts = np.r_[0, np.unique(ends), n]
+        raw, mean = np.zeros((2, g))
+        for i, j in zip(cuts[:-1], cuts[1:]):
+            Z = X[i:j].astype(np.float64, copy=False)
+            Z.sum_duplicates()
+            mean += Z.T @ (d_inv[i:j] * q[i:j])
+            np.square(Z.data, out=Z.data)
+            raw += Z.T @ (d_inv[i:j] ** 2)
+        removed = mean ** 2
+        val = raw - removed
+        columns = np.flatnonzero(removed > val)
+        if len(columns):
+            # Visit each row once, even if every gene needs centering.
+            val[columns] = 0.
+            height = max(1, _PANEL // len(columns))
+            for start, end in zip(cuts[:-1], cuts[1:]):
+                for i in range(start, end, height):
+                    rows = slice(i, min(i + height, end))
+                    Y = X[rows, columns].astype(np.float64, copy=False).toarray()
+                    Y *= d_inv[rows, None]
+                    Y -= np.outer(q[rows], mean[columns])
+                    val[columns] += np.einsum("ij,ij->j", Y, Y)
+        return raw, val
+
+    raw, val = np.empty(g), np.empty(g)
+    width = max(1, _PANEL // n)
+    for j in range(0, g, width):
+        cols = slice(j, j + width)
+        Y = np.asarray(X[:, cols], dtype=np.float64) * d_inv[:, None]
+        raw[cols] = np.einsum("ij,ij->j", Y, Y)
+        Y -= np.outer(q, q @ Y)
+        val[cols] = np.einsum("ij,ij->j", Y, Y)
+    return raw, val
+
+
+def _background_precision(
+    X: np.ndarray | sp.spmatrix,
+    d_inv: np.ndarray,
+    inv_cn: np.ndarray,
+    q: np.ndarray,
+    v: float,
+) -> np.ndarray:
+    """v (v I + A A.T)^-1 for A = (I - q q.T) diag(d_inv) X diag(inv_cn).
+
+    Only the lower triangle is needed up through inversion. Sparse products
+    cost the sum of squared column occupancies. Pack frequently occupied
+    columns into BLAS panels instead of scattering quadratic numbers of
+    updates, and give disjoint row panels of the sparse product to workers.
+    Both parts accumulate the very same outer products in double precision.
+    """
+    from scipy.linalg.blas import dger, dsymv, dsyr2, dsyrk
+    from scipy.linalg.lapack import dpotrf, dpotri
+    from .solver import share_out
+
+    n = X.shape[0]
+    gram = np.zeros((n, n), dtype=np.float64, order="F")
+    active = np.flatnonzero(inv_cn)
+    if sp.issparse(X):
+        X = _coalesced(X).tocsc()
+        # One scattered double can touch an entire 64-byte line. Count at
+        # least one cell per stored entry, and at least its share of the
+        # exposure mass. For a sparse column x with support S, Cauchy gives
+        # (q.T x)^2 <= ||x||^2 sum(q[S]^2), so even in highly uneven tissue
+        # the sparse part cannot lose most of its norm under projection.
+        cost = np.maximum(1.0, n * (q * q))
+        nonempty = np.flatnonzero(np.diff(X.indptr))
+        occupancy = np.zeros(X.shape[1], dtype=np.float64)
+        occupancy[nonempty] = np.add.reduceat(cost[X.indices], X.indptr[nonempty])
+        pack = occupancy[active] * (64 // gram.itemsize) >= n
+        rare, active = active[~pack], active[pack]
+        if len(rare):
+            subset = X[:, rare].astype(np.float64, copy=False)
+            subset.data *= d_inv[subset.indices]
+            subset.data *= np.repeat(inv_cn[rare], np.diff(subset.indptr))
+            rows = subset.tocsr()
+            del subset
+            # Reuse each sparse block on both sides of the product. A
+            # worker owns a square tile, not a copy of a matrix prefix.
+            tiles = [slice(j, j + 256) for j in range(0, n, 256)]
+            left = [rows[s] for s in tiles]
+            del rows
+            right = [block.T.tocsr() for block in left]
+
+            def triangle(ij: tuple[int, int]) -> None:
+                i, j = ij
+                gram[tiles[i], tiles[j]] = (left[i] @ right[j]).toarray()
+
+            share_out(triangle, [(i, j) for i in range(len(tiles)) for j in range(i + 1)])
+            del left, right
+            # The projected sparse Gram is a symmetric rank-two update.
+            r = dsymv(1.0, gram, q, lower=1)
+            r -= (0.5 * (q @ r)) * q
+            gram = dsyr2(-1.0, r, q, a=gram, lower=1, overwrite_a=1)
+
+    for j in range(0, len(active), 1024):
+        indices = active[j : j + 1024]
+        panel = X[:, indices]
+        if sp.issparse(panel):
+            panel = panel.astype(np.float64, copy=False).toarray(order="F")
+        else:
+            panel = np.array(panel, copy=True, dtype=np.float64, order="F")
+        panel *= d_inv[:, None]
+        # Center before normalizing: a nearly constant column may have a
+        # tiny residual even when its raw squared norm is enormous.
+        panel = dger(-1.0, q, q @ panel, a=panel, overwrite_a=1)
+        # Reorthogonalization removes roundoff amplified by division by a
+        # small residual norm. The exposure projector is idempotent.
+        panel = dger(-1.0, q, q @ panel, a=panel, overwrite_a=1)
+        panel *= inv_cn[indices]
+        gram = dsyrk(1.0, panel, beta=1.0, c=gram, lower=1, overwrite_c=1)
+
+    gram[np.diag_indices(n)] += v
+    triangular, info = dpotrf(gram, lower=1, overwrite_a=1, clean=0)
+    if info != 0:
+        raise np.linalg.LinAlgError(f"Background Cholesky factorization failed ({info})")
+    p, info = dpotri(triangular, lower=1, overwrite_c=1)
+    if info != 0:
+        raise np.linalg.LinAlgError(f"Background precision inversion failed ({info})")
+    p *= v
+    for j in range(n):
+        p[:j, j] = p[j, :j]
+    return p
+
+
+def _contact_diagonal(P: np.ndarray, kernel: sp.csr_matrix, q: np.ndarray, a: np.ndarray) -> np.ndarray:
+    """diag(P W P), with W the zero-diagonal exposure-corrected contact kernel."""
+    rows = P.T  # symmetric; take contiguous rows
+    diagonal = -2.0 * (rows @ q) * (rows @ a)
+    diagonal += np.einsum("ij,ij,j->i", rows, rows, 2.0 * q * a)
+    for j in range(0, len(q), 256):
+        panel = slice(j, j + 256)
+        diagonal[panel] += np.einsum("ij,ji->i", rows[panel], kernel @ rows[panel].T)
+    return diagonal
+
+
 def compute_specific_coloc(
     dec: SpatialComplex,
     X: np.ndarray | sp.spmatrix,
@@ -107,6 +277,7 @@ def compute_specific_coloc(
         empty = np.array([], dtype=np.float64)
         return empty, empty, empty, {"mode": "empty"}
 
+    X = _coalesced(X)
     if recover_counts:
         C_rec, rec_mode = recover_exact_counts(X)
     else:
@@ -142,24 +313,9 @@ def compute_specific_coloc(
         # Uniform q: use canonical coordinate-order first spot
         q_anchor = int(np.lexsort(tuple(dec.coords[:, d] for d in range(dec.coords.shape[1] - 1, -1, -1)))[0])
 
-    # Exact O(nnz) column norms ||P_q (d * x_j)||
-    if is_sp:
-        raw_n2 = np.asarray(Xw.power(2).T @ (d_inv * d_inv), dtype=np.float64).ravel()
-        col_s = np.asarray(Xw.sum(axis=0), dtype=np.float64).ravel()
-        val_n2 = raw_n2 - (col_s * col_s) / e_sum
-        Xw_csc = Xw.tocsc()
-    else:
-        # Chunk over rows when N is large to keep RAM low
-        raw_n2 = np.zeros(G, dtype=np.float64)
-        qtY = np.zeros(G, dtype=np.float64)
-        r_blk = max(1024, min(16384, int(2.5e7 // max(G, 1))))
-        for r0 in range(0, N, r_blk):
-            r1 = min(N, r0 + r_blk)
-            Yb = np.asarray(Xw[r0:r1], dtype=np.float64) * d_inv[r0:r1, None]
-            raw_n2 += np.sum(Yb * Yb, axis=0)
-            qtY += q[r0:r1] @ Yb
-        val_n2 = raw_n2 - qtY * qtY
-        Xw_csc = None
+    raw_n2, val_n2 = _projected_norms(Xw, d_inv, q)
+    if not np.isfinite(val_n2).all():
+        raise ValueError("Expression and exposure must have finite projected norms.")
     cnorm = np.sqrt(np.where(val_n2 > N * np.finfo(np.float64).eps * np.maximum(raw_n2, 1e-30), val_n2, 0.0))
     valid = cnorm > 0.0
     n_val = int(np.sum(valid))
@@ -183,8 +339,7 @@ def compute_specific_coloc(
     u_genes, inv_map = np.unique(p_arr, return_inverse=True)
     pi, pj = inv_map.reshape(-1, 2).T
     if is_sp:
-        M_ep = Xw_csc[:, u_genes].toarray().astype(np.float64)
-        del Xw_csc
+        M_ep = Xw[:, u_genes].toarray().astype(np.float64)
     else:
         M_ep = np.asarray(Xw[:, u_genes], dtype=np.float64)
     M_ep *= d_inv[:, None]
@@ -192,11 +347,8 @@ def compute_specific_coloc(
     R_ep = M_ep * inv_cn[u_genes][None, :]
     del M_ep
 
-    # Exact zero-rank-truncation P = v * (v I + A A^T)^{-1}:
-    # - When n_val_bg <= 512 (STARmap, BaristaSeq, osmFISH, SeqFISH, Xenium): exact G_bg x G_bg Cholesky
-    #   P = I - U_ex U_ex^T (1e-15 exact diag(P W P), zero CG iterations, zero probe variance).
-    # - When n_val_bg > 512 (full-transcriptome Visium / 100k sparse): exact matrix-free Block-CG
-    #   (1e-7 relative residual, zero rank truncation) + 32 canonical-order Rademacher probes for diag(P W P).
+    # No gene rank truncation: evaluate P = v (v I + A A.T)^-1 directly
+    # when a small factor fits in memory, and by conjugate gradients otherwise.
     inv_cn_bg2 = inv_cn_bg * inv_cn_bg
     use_exact_gram = (n_val_bg <= 512)
     use_exact_dual_n = (not use_exact_gram) and (N <= 5_000)
@@ -226,37 +378,14 @@ def compute_specific_coloc(
             out_P = B2 - U_ex @ (U_ex.T @ B2)
             return out_P[:, 0] if B_in.ndim == 1 else out_P
     elif use_exact_dual_n:
-        # Exact N x N Cholesky P = v * (v I + A A^T)^{-1} for Visium / STARmap (N <= 5,000, G > 512):
-        # Exact contact-scale apply_P and diag(P W P); pays off on larger pair lists (~200 pairs) vs Block-CG.
-        if is_sp:
-            X_sc = (sp.diags(d_inv) @ Xw) @ sp.diags(inv_cn_bg)
-            G_raw = (X_sc @ X_sc.T).toarray().astype(np.float64, copy=False)
-            del X_sc
-            gq = G_raw @ q
-            qgq = float(q @ gq)
-            K_nn = G_raw - np.outer(gq, q) - np.outer(q, gq) + qgq * np.outer(q, q)
-            del G_raw
-        else:
-            K_nn = np.zeros((N, N), dtype=np.float64)
-            c_blk_n = max(256, min(2048, int(2.5e7 // max(N, 1))))
-            for g0 in range(0, G, c_blk_n):
-                g1 = min(G, g0 + c_blk_n)
-                Ab = np.asarray(Xw[:, g0:g1], dtype=np.float64) * d_inv[:, None]
-                Ab -= np.outer(q, q @ Ab)
-                Ab *= inv_cn_bg[g0:g1][None, :]
-                K_nn += Ab @ Ab.T
-        K_nn = 0.5 * (K_nn + K_nn.T)
-        K_nn[np.diag_indices_from(K_nn)] += v
-        from scipy.linalg import cho_factor as _cf_m1, cho_solve as _cs_m1
-        P_ex = v * _cs_m1(_cf_m1(K_nn, lower=True, check_finite=False), np.eye(N, dtype=np.float64), check_finite=False)
-        del K_nn
+        P_ex = _background_precision(Xw, d_inv, inv_cn_bg, q, v)
 
         def apply_P(B_in: np.ndarray, tol_cg: float = 1e-7, max_it: int = 80) -> np.ndarray:
             B2 = B_in[:, None] if B_in.ndim == 1 else np.asarray(B_in, dtype=np.float64)
             out_P = P_ex @ B2
             return out_P[:, 0] if B_in.ndim == 1 else out_P
 
-        # 32 canonical-order probes for paracrine scales si >= 1 (exact 1e-15 contact diag at si=0!)
+        # The contact diagonal is exact. Probe the longer-range operators.
         n_probes = 32
         ord_pr = canonical_cell_order(dec.coords, dec.sample_codes)
         rng_pr = np.random.default_rng(int(seed) + 271828)
@@ -372,7 +501,9 @@ def compute_specific_coloc(
     n_s = len(op_list)
     p_scales = np.ones((n_p, n_s), dtype=np.float64)
     pred_scales = np.zeros((n_p, n_s), dtype=np.float64)
-    p_chunk = max(16, min(64, int(1.0e7 // max(N, 1))))
+    # Two directions, each with an instrument, target, residual and product.
+    # Bound their aggregate storage, not just one of the eight columns.
+    p_chunk = max(1, min(64, _PANEL // (8 * N)))
 
     for si, K_fn in enumerate(op_list):
         a_off = exposure_annihilator(q, K_fn(q[:, None]).ravel(), anchor=q_anchor)
@@ -397,10 +528,9 @@ def compute_specific_coloc(
                 diag_base += np.sum(U_ex[:, c0:c1] * (U_ex @ UtB[c0:c1, :].T), axis=1)
             del UtB
         elif use_exact_dual_n and si == 0:
-            # Exact 1e-15 contact diag(P W P) via one sparse-dense K0 @ P_ex!
-            diag_base = np.einsum("ij,ji->i", P_ex, W_op(P_ex))
+            diag_base = _contact_diagonal(P_ex, K0, q, a_off)
         else:
-            # Order-invariant Hutchinson diag(P W P) reusing cached Q_pr across paracrine scales (32 probes; exact diag at si=0 for N<=5k)
+            # Reuse the same projected probes across scales.
             PWQ_pr = apply_P(W_op(Q_pr), tol_cg=1e-4)
             diag_base = np.mean(Z_pr * PWQ_pr, axis=1)
             del PWQ_pr
@@ -461,27 +591,21 @@ def compute_specific_coloc(
             S2w = S2m * isq_d1[:, None]
             AS2 = S2w + dec.G0 @ S2w
             v_1h = np.maximum(np.sum(AS1 * AS1, axis=0), np.sum(AS2 * AS2, axis=0))
+            del S1, S1w, S2m, S2w, AS1, AS2
             v_lb = np.maximum.reduce([v_hw, v_1h, np.full(nc, 1e-30)])
             p_lb = norm.sf(sc_c / np.sqrt(v_lb))
             p_scales[k0:k1, si] = p_lb
 
-            # Refine ALL positive-score pairs with exact B=3 composite REML (no screening threshold inversion!)
-            for off in range(nc):
-                if sc_c[off] <= 0.0:
-                    continue
-                k = k0 + off
-                i, j = int(pi[k]), int(pj[k])
-                lk, rk = Lc[:, off], Rc[:, off]
-                nl, nr = float(np.std(lk)), float(np.std(rk))
-                if nl <= 1e-12 or nr <= 1e-12:
-                    continue
-                _, _, pp1, _ = reml_engine.test_batch(
-                    lk / nl, R_ep_n[:, j : j + 1], W_reml=W_coloc, include_z_in_reml=True,
-                )
-                _, _, pp2, _ = reml_engine.test_batch(
-                    rk / nr, R_ep_n[:, i : i + 1], W_reml=W_coloc, include_z_in_reml=True,
-                )
-                p_scales[k, si] = max(float(p_lb[off]), float(pp1[0]), float(pp2[0]))
+            # Both directions are separate, column-matched regressions.
+            # There is no p-value screen: every positive score is refined.
+            nl, nr = np.std(Lc, axis=0), np.std(Rc, axis=0)
+            pos = np.flatnonzero((sc_c > 0.0) & (nl > 1e-12) & (nr > 1e-12))
+            if len(pos):
+                instruments = np.hstack([Lc[:, pos] / nl[pos], Rc[:, pos] / nr[pos]])
+                targets = R_ep_n[:, np.r_[p_j_sl[pos], p_i_sl[pos]]]
+                _, _, pp, _ = reml_engine.test_batch(instruments, targets, W_reml=W_coloc, include_z_in_reml=True)
+                del instruments, targets
+                p_scales[k0 + pos, si] = np.maximum(p_lb[pos], np.maximum(pp[:len(pos)], pp[len(pos):]))
 
         del Zq_ep
 

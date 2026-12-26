@@ -61,4 +61,4 @@ def test_hot_programs_full_rank_known_returns_empty():
     """When known spans all G genes, the orthogonal complement is zero and hot_programs must not scan float32 round-off noise."""
     X, dec, z = _noise(side=24, genes=16, seed=7)
     A, programs, info = _search(X, dec, z, known=np.eye(16))
-    assert A.shape == (len(z), 0) and programs is None and info["hot"] == 0 and info["places"] == []
+    assert A.shape == (len(z), 0) and programs is None and info["hot"] == 0 and info["places"] == [] and info["level"] == 0.0
