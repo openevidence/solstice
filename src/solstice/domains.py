@@ -21,7 +21,6 @@ from scipy.linalg import eigh as _gen_eigh
 from scipy.optimize import linear_sum_assignment
 from scipy.stats import t as student_t
 from scipy.special import i0e, i1e, ndtr, ndtri
-from sklearn.cluster import AgglomerativeClustering, KMeans
 from sklearn.utils.extmath import svd_flip
 from .canonical import (
     canonical_cell_order,
@@ -42,6 +41,7 @@ from .fine import FineStep, contrasts, depth_law, depth_scales, local_programs
 from .resolution import domain_count
 from .scan import hot_programs
 from .solver import share_out
+from .starts import _blocks, _ridge_cov, build_proto_starts
 
 try:
     from numba import njit as _njit, prange as _prange
@@ -1442,11 +1442,6 @@ def _exact_surjection(scores: np.ndarray, K: int) -> np.ndarray:
     return lbl
 
 
-def _blocks(n: int) -> list[slice]:
-    """Cells in blocks, at least one."""
-    return [slice(i, min(i + 50_000, n)) for i in range(0, max(n, 1), 50_000)]
-
-
 def _shares(logits: np.ndarray) -> np.ndarray:
     """Posterior shares of a block of cells (cells x components) from their logits (components x cells, overwritten)."""
     logits -= logits.max(axis=0)
@@ -1480,14 +1475,19 @@ class _PottsMRFGMM:
         d = self.covariance_.shape[0]
         cov = 0.5 * (self.covariance_ + self.covariance_.T)
         cov[np.diag_indices(d)] = np.maximum(cov[np.diag_indices(d)], 1e-8)
-        L = np.linalg.cholesky(cov)
+        try:
+            L = np.linalg.cholesky(cov)
+        except np.linalg.LinAlgError:
+            tr_avg = max(float(np.trace(cov)) / max(d, 1), 1.0)
+            L = np.linalg.cholesky(cov + (1e-8 * tr_avg) * np.eye(d, dtype=np.float64))
         self._prec_chol = np.linalg.solve(L, np.eye(d, dtype=np.float64)).T
         self._log_det = 2.0 * float(np.sum(np.log(np.diag(L))))
 
     def _log_prob_chunk(self, Xc: np.ndarray) -> np.ndarray:
         d = self.means_.shape[1]
-        XP = Xc @ self._prec_chol
-        MP = self.means_ @ self._prec_chol
+        m0 = self.means_.mean(axis=0, keepdims=True)
+        XP = (Xc - m0) @ self._prec_chol
+        MP = (self.means_ - m0) @ self._prec_chol
         x2 = np.sum(XP * XP, axis=1, keepdims=True)
         m2 = np.sum(MP * MP, axis=1, keepdims=True).T
         maha = np.maximum(x2 + m2 - 2.0 * (XP @ MP.T), 0.0)
@@ -1533,10 +1533,21 @@ class _PottsMRFGMM:
             return np.argmax(ll, axis=1).astype(np.int64)
         ll, blocks = ll.T, _blocks(N)
         rows = [W_potts[b] for b in blocks]
-        resp = np.concatenate(share_out(lambda b: _shares(ll[:, b].copy()), blocks))
+        resp = np.empty((N, self.n_components), dtype=np.float64)
+        new = np.empty((N, self.n_components), dtype=np.float64)
+
+        def _init_b(b: slice):
+            resp[b] = _shares(ll[:, b].copy())
+
+        share_out(_init_b, blocks)
         for it in range(n_iter):
-            new = np.concatenate(share_out(lambda i: _shares(ll[:, blocks[i]] + self.beta_ * (rows[i] @ resp).T), list(range(len(blocks)))))
-            change, resp = max(share_out(lambda b: float(np.abs(new[b] - resp[b]).max()), blocks)), new
+            def _upd(i: int) -> float:
+                b = blocks[i]
+                new[b] = _shares(ll[:, b] + self.beta_ * (rows[i] @ resp).T)
+                return float(np.abs(new[b] - resp[b]).max())
+
+            change = max(share_out(_upd, list(range(len(blocks)))))
+            resp, new = new, resp
             if change < 1e-3 and it >= 4:
                 break
         return np.argmax(resp, axis=1).astype(np.int64)
@@ -1550,174 +1561,208 @@ class _PottsMRFGMM:
         reg_frac: float = 0.20,
         order: np.ndarray | None = None,
         beta_mult: float = 1.0,
-        n_iter: int = 25,
+        n_iter: int = 60,
         exact_k: bool = False,
         seed: int = 0,
         n_starts: int = 10,
     ) -> tuple["_PottsMRFGMM", np.ndarray]:
+        del seed
+        X = np.asarray(X, dtype=np.float64)
         N, d = X.shape
         K = int(n_components)
-        tr_idx = (
-            order[np.linspace(0, N - 1, 25_000, dtype=np.int64)]
-            if (order is not None and N > 25_000)
-            else (order if order is not None else np.arange(N, dtype=np.int64))
-        )
-        tr_avg_init = max(float(np.mean(np.var(X[tr_idx], axis=0))), 1e-8)
+        eye_d = np.eye(d, dtype=np.float64)
+
+        if N == 0:
+            k_out = max(K, 1)
+            model = cls(np.full(k_out, 1.0 / k_out), np.zeros((k_out, d), dtype=np.float64), eye_d, beta=0.0, reg_frac=reg_frac)
+            model.wss_ = model.gmm_ll_ = model.ent_ = 0.0
+            return model, np.zeros(0, dtype=np.int64)
 
         if K <= 1 or N <= K:
-            mu0 = X.mean(axis=0, keepdims=True)
+            c0 = 0.5 * (X.min(axis=0, keepdims=True) + X.max(axis=0, keepdims=True))
+            mu0 = c0 + (X - c0).mean(axis=0, keepdims=True)
             Xc = X - mu0
-            cov0 = (Xc.T @ Xc) / max(N, 1)
-            cov0 = 0.5 * (cov0 + cov0.T)
-            cov0 = (1.0 - reg_frac) * cov0 + reg_frac * tr_avg_init * np.eye(d)
+            cov0 = _ridge_cov((Xc.T @ Xc) / float(N), reg_frac, eye_d)
             wss0 = float(np.sum(Xc * Xc))
             if K <= 1:
                 model = cls(np.array([1.0]), mu0, cov0, beta=0.0, reg_frac=reg_frac)
-                model.wss_ = wss0
+                model.wss_, model.gmm_ll_, model.ent_ = wss0, 0.0, 0.0
                 return model, np.zeros(N, dtype=np.int64)
-            means = np.zeros((K, d), dtype=np.float64)
-            for c in range(K):
-                means[c] = X[c % N]
+            idx_ord = order if order is not None else np.arange(N, dtype=np.int64)
+            means = X[idx_ord[np.arange(K, dtype=np.int64) % N]].copy()
+            lbl = np.empty(N, dtype=np.int64)
+            lbl[idx_ord] = np.arange(N, dtype=np.int64) % K
             model = cls(np.full(K, 1.0 / K), means, cov0, beta=0.0, reg_frac=reg_frac)
-            model.wss_ = 0.0
-            return model, np.arange(N, dtype=np.int64) % K
+            model.wss_ = model.gmm_ll_ = model.ent_ = 0.0
+            return model, lbl
 
-        sub_n = min(N, 2048)
-        if order is not None:
-            sub_idx = order[np.linspace(0, N - 1, sub_n, dtype=np.int64)] if N > sub_n else order
-        else:
-            sub_idx = np.linspace(0, N - 1, sub_n, dtype=np.int64) if N > sub_n else np.arange(N, dtype=np.int64)
-        Xs = X[sub_idx]
         blocks = _blocks(N)
-        rows = [W_potts[b] for b in blocks]
-
-        # Deterministic geometric multi-starts (zero RNG -> exact seed, permutation, and CPU/GPU invariance):
-        # (1) Ward hierarchical centroids, (2) PC1-quantile laminar centroids, (3) Gonzalez farthest-point k-center centroids.
-        def _assign_centers(cc: np.ndarray) -> np.ndarray:
-            c2 = np.sum(cc * cc, axis=1)[None, :]
-            return np.concatenate(share_out(lambda b: np.argmin(c2 - 2.0 * (X[b] @ cc.T), axis=1), blocks))
-
-        inits: list[np.ndarray] = []
-        # Start 1: Ward hierarchical clustering
-        lbl_w = AgglomerativeClustering(n_clusters=K, linkage="ward").fit_predict(Xs)
-        c_w = np.array([Xs[lbl_w == c].mean(axis=0) if np.any(lbl_w == c) else Xs[c % len(Xs)] for c in range(K)])
-        inits.append(_assign_centers(c_w))
-
-        if int(n_starts) >= 2 and len(Xs) >= K:
-            # Start 2: PC1-quantile laminar initialization (refined by deterministic Lloyd KMeans)
-            Xs_c = Xs - Xs.mean(axis=0, keepdims=True)
-            _, _, Vt1 = np.linalg.svd(Xs_c, full_matrices=False)
-            proj1 = Xs_c @ Vt1[0]
-            if proj1[int(np.argmax(np.abs(proj1)))] < 0.0:
-                proj1 = -proj1
-            q_edges = np.quantile(proj1, np.linspace(0.0, 1.0, K + 1))
-            c_q = np.empty((K, d), dtype=np.float64)
-            for c_i in range(K):
-                m_q = (proj1 >= q_edges[c_i]) & (proj1 <= q_edges[c_i + 1] if c_i == K - 1 else proj1 < q_edges[c_i + 1])
-                c_q[c_i] = Xs[m_q].mean(axis=0) if np.any(m_q) else Xs[c_i % len(Xs)]
-            km_q = KMeans(n_clusters=K, init=c_q, n_init=1, max_iter=30, random_state=0).fit(Xs)
-            inits.append(_assign_centers(km_q.cluster_centers_))
-
-        if int(n_starts) >= 3 and len(Xs) >= K:
-            # Start 3: Deterministic Gonzalez farthest-point k-center initialization (refined by Lloyd KMeans)
-            d_mean = np.sum((Xs - Xs.mean(axis=0, keepdims=True)) ** 2, axis=1)
-            chosen = [int(np.argmax(d_mean))]
-            min_d2 = np.sum((Xs - Xs[chosen[0]]) ** 2, axis=1)
-            for _ in range(1, K):
-                nxt = int(np.argmax(min_d2))
-                chosen.append(nxt)
-                min_d2 = np.minimum(min_d2, np.sum((Xs - Xs[nxt]) ** 2, axis=1))
-            c_fp = Xs[chosen].copy()
-            km_fp = KMeans(n_clusters=K, init=c_fp, n_init=1, max_iter=30, random_state=0).fit(Xs)
-            inits.append(_assign_centers(km_fp.cluster_centers_))
-
-        if int(n_starts) >= 4 and len(Xs) >= K:
-            # Start 4: Lloyd-refined Ward centroids
-            km_w = KMeans(n_clusters=K, init=c_w, n_init=1, max_iter=30, random_state=0).fit(Xs)
-            inits.append(_assign_centers(km_w.cluster_centers_))
-
-        if int(n_starts) >= 5 and len(Xs) >= K and d >= 2:
-            # Start 5: Leading-subspace (top min(4, d) PCs) Ward -> full-space Lloyd refinement
-            Xs_c = Xs - Xs.mean(axis=0, keepdims=True)
-            _, _, Vt_sub = np.linalg.svd(Xs_c, full_matrices=False)
-            d_sub = min(4, Vt_sub.shape[0])
-            P_sub = Xs_c @ Vt_sub[:d_sub].T
-            for j_s in range(d_sub):
-                if P_sub[int(np.argmax(np.abs(P_sub[:, j_s]))), j_s] < 0.0:
-                    P_sub[:, j_s] = -P_sub[:, j_s]
-            lbl_sub = AgglomerativeClustering(n_clusters=K, linkage="ward").fit_predict(P_sub)
-            c_sub = np.array([Xs[lbl_sub == c].mean(axis=0) if np.any(lbl_sub == c) else Xs[c % len(Xs)] for c in range(K)])
-            km_sub = KMeans(n_clusters=K, init=c_sub, n_init=1, max_iter=30, random_state=0).fit(Xs)
-            inits.append(_assign_centers(km_sub.cluster_centers_))
+        has_edges = W_potts.nnz > 0
+        rows = [W_potts[b] for b in blocks] if has_edges else []
 
         def total(task):
             """Sum of what a task returns for every block of cells."""
             return sum(share_out(task, blocks))
 
-        sum_xx = total(lambda b: X[b].T @ X[b])
-        eye_d = np.eye(d, dtype=np.float64)
+        mu_0, sum_xc2, leaf_id, lbl_s1, s1_full, beta_params, unique_cands = build_proto_starts(
+            X, K, W_potts, reg_frac, n_starts
+        )
         const_term = -0.5 * d * np.log(2.0 * np.pi)
 
-        def mixture(resp: np.ndarray):
-            """The mixture that fits the shares of the cells: weights, means, covariance, WSS, and the log-likelihoods of a block (components x cells)."""
-            nk = np.maximum(total(lambda b: resp[b].sum(axis=0)), 1e-6)
-            pi_k = np.maximum(nk / float(N), 1e-3 / float(K))
-            pi_k /= pi_k.sum()
-            means = total(lambda b: resp[b].T @ X[b]) / nk[:, None]
-            S_pool = (sum_xx - (means * nk[:, None]).T @ means) / float(N)
+        def _factor_gmm(pi_k: np.ndarray, means: np.ndarray, cov_reg: np.ndarray):
+            L_c = np.linalg.cholesky(cov_reg)
+            wh = np.linalg.solve(L_c, eye_d)
+            W_m = (means - mu_0[None, :]) @ wh.T
+            P_mat = W_m @ wh
+            fix_rel = -0.5 * np.sum(W_m * W_m, axis=1) + np.log(np.maximum(pi_k, 1e-12))
+            return wh, P_mat, fix_rel, float(np.sum(np.log(np.diag(L_c))))
+
+        def _rel_scores(P_mat: np.ndarray, fix_rel: np.ndarray, b: slice) -> np.ndarray:
+            return P_mat @ (X[b] - mu_0[None, :]).T + fix_rel[:, None]
+
+        def _potts_beta(P_mat: np.ndarray, fix_rel: np.ndarray) -> float:
+            if not has_edges:
+                return 0.0
+
+            def _bm(b: slice) -> np.ndarray:
+                p2 = np.partition(_rel_scores(P_mat, fix_rel, b), -2, axis=0)[-2:]
+                return np.maximum(p2[1] - p2[0], 0.0)
+
+            return max(1.5, min(8.0, float(beta_mult) * float(np.median(np.concatenate(share_out(_bm, blocks))))))
+
+        # Symmetric, start-order- and order-invariant Potts coupling beta from the best non-spatial tied-GMM margin.
+        _, P_b, fix_b, _ = _factor_gmm(*beta_params)
+        beta = _potts_beta(P_b, fix_b)
+
+        def mixture(resp: np.ndarray, fixed_pi: np.ndarray | None = None):
+            """The mixture that fits the shares of the cells: weights, means, covariance, WSS, fused scores, and exact gmm_ll."""
+            nk_raw = total(lambda b: resp[b].sum(axis=0))
+            nk = np.maximum(nk_raw, 1e-6)
+            if fixed_pi is None:
+                pi_k = np.maximum(nk / float(N), 1e-3 / float(K))
+                pi_k /= pi_k.sum()
+            else:
+                pi_k = fixed_pi
+            dm_raw = total(lambda b: resp[b].T @ (X[b] - mu_0[None, :])) / nk[:, None]
+            dm = np.where(nk_raw[:, None] > 1e-6, dm_raw, 0.0)
+            means = mu_0[None, :] + dm
+            S_pool = (sum_xc2 - (dm * nk_raw[:, None]).T @ dm) / float(N)
             S_pool = 0.5 * (S_pool + S_pool.T)
-            wss = max(float(np.trace(sum_xx)) - float(np.sum(nk[:, None] * (means * means))), 1e-12)
-            cov_reg = (1.0 - reg_frac) * S_pool + reg_frac * max(float(np.trace(S_pool)) / max(d, 1), 1e-8) * eye_d
-            L_chol = np.linalg.cholesky(cov_reg + 1e-10 * eye_d)
-            whiten = np.linalg.solve(L_chol, eye_d)
-            W_m = means @ whiten.T
-            fixed = const_term - float(np.sum(np.log(np.diag(L_chol)))) - 0.5 * np.sum(W_m * W_m, axis=1) + np.log(pi_k)
+            wss = max(float(np.trace(sum_xc2)) - float(np.sum(nk_raw[:, None] * (dm * dm))), 1e-12)
+            cov_reg = _ridge_cov(S_pool, reg_frac, eye_d)
+            wh, P_mat, fix_rel, logdet_half = _factor_gmm(pi_k, means, cov_reg)
+            gmm_ll = (
+                float(N) * (const_term - logdet_half)
+                - 0.5 * float(N) * float(np.trace(wh @ S_pool @ wh.T))
+                + float(np.sum(nk_raw * np.log(np.maximum(pi_k, 1e-12))))
+            )
+            return pi_k, means, cov_reg, wss, P_mat, fix_rel, gmm_ll
 
-            def log_likelihood(b: slice) -> np.ndarray:
-                W_x = whiten @ X[b].T
-                return W_m @ W_x + fixed[:, None] - 0.5 * np.sum(W_x * W_x, axis=0)
+        n_it = max(0, int(n_iter))
 
-            return pi_k, means, cov_reg, wss, log_likelihood
+        def _hard_resp(lbl_full: np.ndarray) -> np.ndarray:
+            r0 = np.full((N, K), 0.02 / max(K - 1, 1), dtype=np.float64)
+            r0[np.arange(N), lbl_full] = 0.98
+            return r0
 
-        # Neighbours vote with a weight that every start shares: the median margin between the two best components of the first
-        beta, best = None if W_potts.nnz > 0 else 0.0, (np.inf,)
-        for init_lbl in inits:
-            resp = np.full((N, K), 0.02 / max(K - 1, 1), dtype=np.float64)
-            resp[np.arange(N), init_lbl] = 0.98
-            for it in range(n_iter):
-                *_, ll = mixture(resp)
-                if beta is None:
-                    p2 = np.concatenate(share_out(lambda b: np.partition(ll(b), -2, axis=0)[-2:].T, blocks))
-                    beta = max(1.5, min(8.0, beta_mult * float(np.median(np.maximum(p2[:, 1] - p2[:, 0], 0.0)))))
-                new = np.empty_like(resp)
+        def _run_em(resp_init: np.ndarray, beta_val: float, fixed_pi: np.ndarray | None = None):
+            resp_cur = resp_init
+            new = np.empty((N, K), dtype=np.float64)
+            a_steps = (5 if n_it >= 10 else max(0, n_it // 2)) if (has_edges and beta_val > 0.0) else 0
+            stop_it = max(6, a_steps + 5) if a_steps > 0 else 6
+            for it in range(n_it):
+                _, _, _, _, P_cur, fix_cur, _ = mixture(resp_cur, fixed_pi=fixed_pi)
+                b_t = beta_val * min(1.0, float(it + 1) / float(a_steps)) if (a_steps > 0 and it < a_steps) else beta_val
 
                 def update(i: int) -> float:
                     b = blocks[i]
-                    new[b] = _shares(ll(b) + beta * (rows[i] @ resp).T)
-                    return float(np.abs(new[b] - resp[b]).max())
+                    logits = _rel_scores(P_cur, fix_cur, b)
+                    if has_edges and b_t > 0.0:
+                        logits += b_t * (rows[i] @ resp_cur).T
+                    new[b] = _shares(logits)
+                    return float(np.abs(new[b] - resp_cur[b]).max())
 
-                change, resp = max(share_out(update, list(range(len(blocks))))), new
-                if change < 1e-3 and it >= 6:
+                change = max(share_out(update, list(range(len(blocks)))))
+                resp_cur, new = new, resp_cur
+                if change < 1e-3 and it >= stop_it:
                     break
 
-            pi_k, means, cov_reg, wss, ll = mixture(resp)
+            pi_k, means, cov_reg, wss, P_cur, fix_cur, gmm_ll = mixture(resp_cur, fixed_pi=fixed_pi)
 
             def of_block(i: int) -> np.ndarray:
                 b = blocks[i]
-                P = resp[b].T
-                return np.array([np.sum(P * ll(b)), 0.5 * beta * np.sum(P * (rows[i] @ resp).T), -np.sum(P * np.log(np.maximum(P, 1e-30)))])
+                R_b = resp_cur[b]
+                sp_val = 0.5 * beta_val * float(np.sum(R_b * (rows[i] @ resp_cur))) if (has_edges and beta_val > 0.0) else 0.0
+                return np.array([sp_val, -float(np.sum(R_b * np.log(np.maximum(R_b, 1e-30))))])
 
-            parts = sum(share_out(of_block, list(range(len(blocks)))))
+            sp_ent = sum(share_out(of_block, list(range(len(blocks)))))
+            parts = np.array([gmm_ll, sp_ent[0], sp_ent[1]])
             energy = -float(parts.sum())
-            if energy < best[0] - 1e-9 * abs(energy):          # of starts that end in the same place the first counts, whatever the rounding
-                best = energy, resp, (pi_k, means, cov_reg), wss, parts, ll
+            hard_cnt = total(lambda b: np.bincount(np.argmax(resp_cur[b], axis=1), minlength=K))
+            return energy, int(np.sum(hard_cnt > 0)), int(hard_cnt.min()), resp_cur, (pi_k, means, cov_reg), wss, parts, (P_cur, fix_cur)
 
-        _, resp, (pi_k, means, cov_reg), wss, parts, ll = best
+        best = (np.inf, -1)
+        for _, _, (kind, payload) in unique_cands:
+            if kind == "soft":
+                _, P_i, fix_i, _ = _factor_gmm(*payload)
+                resp0 = np.empty((N, K), dtype=np.float64)
+
+                def _init_b(b: slice):
+                    resp0[b] = _shares(_rel_scores(P_i, fix_i, b))
+
+                share_out(_init_b, blocks)
+            else:
+                resp0 = _hard_resp(payload[leaf_id])
+
+            cand = _run_em(resp0, beta)
+            energy, n_live = cand[0], cand[1]
+            better = (
+                (n_live > best[1]) or (n_live == best[1] and energy < best[0] - 1e-9 * abs(energy))
+                if exact_k
+                else (energy < best[0] - 1e-9 * abs(energy))
+            )
+            if better:
+                best = cand
+
+        _, best_live, best_min_cnt, resp, (pi_k, means, cov_reg), wss, parts, (P_fin, fix_fin) = best
         best_model = cls(pi_k, means, cov_reg, beta=beta, reg_frac=reg_frac)
         best_model.wss_, best_model.gmm_ll_, best_model.ent_ = wss, float(parts[0]), float(parts[2])
+
+        # When fixed K is over-specified and unconstrained mixture weights starve a component to <2 cells,
+        # refit with a balanced uniform prior (pi_k = 1/K) so predict_spatial() retains all K domains (fit == transform parity).
+        dom_chk: np.ndarray | None = None
+        if exact_k and s1_full and (best_live < K or best_min_cnt < 2):
+            dom_chk = best_model.predict_spatial(X, W_potts)
+            if len(np.unique(dom_chk)) < K:
+                pi_u = np.full(K, 1.0 / float(K), dtype=np.float64)
+                resp_u = _hard_resp(lbl_s1[leaf_id])
+                _, _, _, _, P_u, fix_u, _ = mixture(resp_u, fixed_pi=pi_u)
+                beta_u = _potts_beta(P_u, fix_u)
+                cand_u = _run_em(resp_u, beta_u, fixed_pi=pi_u)
+                m_u_mod = cls(*cand_u[4], beta=beta_u, reg_frac=reg_frac)
+                dom_u = m_u_mod.predict_spatial(X, W_potts)
+                if len(np.unique(dom_u)) > len(np.unique(dom_chk)):
+                    _, _, _, resp, (pi_k, means, cov_reg), wss, parts, (P_fin, fix_fin) = cand_u
+                    beta = beta_u
+                    best_model = m_u_mod
+                    best_model.wss_, best_model.gmm_ll_, best_model.ent_ = wss, float(parts[0]), float(parts[2])
+                    dom_chk = dom_u
+
         # Use predict_spatial for exact fit/transform parity, falling back to exact surjection when exact_k=True
         if exact_k:
-            domains = _exact_surjection(np.concatenate(share_out(lambda i: (ll(blocks[i]) + beta * (rows[i] @ resp).T).T, list(range(len(blocks))))), K)
+            if dom_chk is not None and len(np.unique(dom_chk)) == K:
+                domains = dom_chk
+            else:
+                def score_blk(i: int) -> np.ndarray:
+                    s = _rel_scores(P_fin, fix_fin, blocks[i])
+                    if has_edges and beta > 0.0:
+                        s += beta * (rows[i] @ resp).T
+                    return s.T
+
+                domains = np.concatenate(share_out(lambda i: np.argmax(score_blk(i), axis=1).astype(np.int64), list(range(len(blocks)))))
+                if len(np.unique(domains)) < K:
+                    scores_all = np.concatenate(share_out(score_blk, list(range(len(blocks)))))
+                    domains = _exact_surjection(scores_all, K)
         else:
             domains = best_model.predict_spatial(X, W_potts)
         return best_model, domains
