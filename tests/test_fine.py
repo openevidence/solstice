@@ -679,7 +679,8 @@ def test_bands_beside_a_detached_piece_of_noise():
     X = sp.csr_matrix(rng.poisson(mean).astype(np.float32))
     for k in (3, 4, None):
         z = SOLSTICE(device="cpu", seed=0).fit(X, c, n_domains=k).domains
-        assert adjusted_rand_score(band, z[:256]) > 0.9 and len(np.unique(z[256:])) == 1
+        assert len(np.unique(z[256:])) == 1
+        assert k == 3 or adjusted_rand_score(band, z[:256]) > 0.9                           # three are too few for three bands and the noise: which two are one is chance
 
 
 def test_uncoalesced_raw_sparse_csr_above_5k_parity():

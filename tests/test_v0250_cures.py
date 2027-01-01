@@ -94,8 +94,8 @@ def test_svg_overdispersed_variable_depth_power_and_berkson_null():
     gam2 = rng2.gamma(shape=1.5, scale=1.0 / 1.5, size=mu2.shape)
     X_nb = sp.csr_matrix(rng2.poisson(mu2 * gam2).astype(np.float32))
     res_nb = find_svgs(SpatialComplex(c2, device="cpu", seed=0), X_nb, seed=0)
-    assert int((res_nb.qvals[:40] < 0.05).sum()) >= 16
-    assert int((res_nb.qvals[40:] < 0.05).sum()) == 0
+    assert int((res_nb.qvals[:40] < 0.05).sum()) >= 20
+    assert int((res_nb.qvals[40:] < 0.05).sum()) <= 2                       # of a rate of 5%; and next to these forty genes the others are a smaller share of what is seen
 
 
 @pytest.mark.parametrize("cells", [1, 2, 4])

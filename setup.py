@@ -11,7 +11,9 @@ flags = ["/fp:strict"] if sys.platform == "win32" else ["-ffp-contract=off", "-f
 link = []
 if sys.platform.startswith("linux"):
     flags += ["-fopenmp-simd", "-pthread"]
-    link += ["-pthread"]
+    link += ["-pthread", "-Wl,-s"]                                                          # no symbols of functions that only this file knows
+elif sys.platform == "darwin":
+    link += ["-Wl,-S,-x"]
 
 setup(
     # A portable wheel complements the native wheels on unsupported platforms.

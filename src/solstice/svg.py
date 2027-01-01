@@ -37,7 +37,7 @@ from .canonical import (
 from .depth import DepthCurves
 from .focal import HotSpots, like_cells
 from .geometry import NyquistGrid, SpatialComplex
-from .units import OfTotals, in_one_form
+from .units import OfTotals, in_one_form, row_sums
 from .solver import share_out
 from .tilenull import TileNull
 
@@ -66,21 +66,74 @@ def _varies(X, xp=np):
     return ((X > xp.amin(X, 0)).sum(0) >= 2) & ((X < xp.amax(X, 0)).sum(0) >= 2) & (len(X) >= 4)
 
 
-def _normal_scores(X) -> np.ndarray:
-    """Blom's normal scores of every column, ties together, centred, in O(nnz log nnz)."""
+def _normal_scores(X, cls: np.ndarray | None = None) -> np.ndarray:
+    """
+    Blom's normal scores of every column among the cells of each class, ties together, centred, in units of their deviation, in O(nnz log nnz). Whatever a class does to the
+    distribution of a column (its mean, its spread, how many values are 0), the scores have mean 0 in it.
+    """
     C = X.tocsc() if sp.issparse(X) else sp.csc_matrix(X)
-    n, column = C.shape[0], np.repeat(np.arange(C.shape[1]), np.diff(C.indptr))
-    o = np.lexsort((C.data, column))
-    x, first = C.data[o], np.flatnonzero(np.r_[True, (np.diff(C.data[o]) != 0) | (np.diff(column) != 0)][: C.nnz])
-    size = np.diff(np.r_[first, C.nnz])
-    rank = np.repeat(first + 0.5 * (size + 1), size) - C.indptr[column]                      # among the entries of the column that are not 0
-    n_zero = n - np.diff(C.indptr)
-    below = np.bincount(column[x < 0.0], minlength=C.shape[1])
-    blom = lambda r: ndtri((r - 0.375) / (n + 0.25))  # noqa: E731
-    out = np.repeat(blom(np.maximum(below + 0.5 * (n_zero + 1.0), 1.0))[None], n, axis=0)
-    out[C.indices[o], column] = blom(np.where(x > 0.0, rank + n_zero[column], rank))
-    out -= out.mean(axis=0)
-    return out / np.maximum(out.std(axis=0), 1.0)
+    n, G = C.shape
+    cls = np.zeros(n, dtype=np.int64) if cls is None else cls
+    size = np.bincount(cls)
+    K, column = len(size), np.repeat(np.arange(G), np.diff(C.indptr))
+    group = column * K + cls[C.indices]
+    o = np.lexsort((C.data, group))
+    x, g = C.data[o], group[o]
+    first = np.flatnonzero(np.r_[True, (np.diff(x) != 0) | (np.diff(g) != 0)][: C.nnz])
+    tied, seen, of = np.diff(np.r_[first, C.nnz]), np.bincount(g, minlength=G * K), np.tile(size, G)
+    rank = np.repeat(first + 0.5 * (tied + 1), tied) - (np.cumsum(seen) - seen)[g]           # among the entries of the group that are not 0
+    n_zero, below = of - seen, np.bincount(g[x < 0.0], minlength=G * K)
+    blom = lambda r, m: ndtri((r - 0.375) / (m + 0.25))  # noqa: E731
+    out = blom(np.maximum(below + 0.5 * (n_zero + 1.0), 1.0), of).reshape(G, K).T[cls]
+    out[C.indices[o], column[o]] = blom(np.where(x > 0.0, rank + n_zero[g], rank), of[g])
+    of_class = sp.csr_matrix((np.ones(n), (cls, np.arange(n))), shape=(K, n))
+    out -= (of_class @ out / size[:, None])[cls]
+    return out / np.maximum(out.std(axis=0), 1e-12)
+
+
+def _above_least(X: np.ndarray | sp.spmatrix) -> np.ndarray | None:
+    """Values from which the mean of the gene was taken: 0 became the least value of the gene, which then many cells share. If most genes have such a value: how far others are above it."""
+    X = (X.toarray() if sp.issparse(X) else np.asarray(X)).astype(np.float64)
+    least = X.min(axis=0)
+    shared = np.sum(X == least, axis=0) > 1
+    return X - least if np.isfinite(least).all() and np.mean(shared) > 0.5 else None
+
+
+def _seen_equally(X: sp.csr_matrix, bend: float) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Values may be divided by the total of a cell, or be logarithms: they still tell how much was seen of it, by their total, by how many genes are there, and by how many equal ones would
+    share as much. Of these three that mixture is taken which goes best with the genes as a whole: with their values, and with whether they are there at all, for a value divided by the total
+    may be right on average however little was seen. Cells that are alike in it make a class, about as many as there are classes. For a gene it is told by the other half of the genes, for a
+    class must not know the gene; but for the total, which is that of all: of a share the rest is told by the others. Returns the classes (cells x halves) and the half of every gene.
+    """
+    n, G = X.shape
+    row, y = np.repeat(np.arange(n), np.diff(X.indptr)), np.expm1(bend * X.data) if bend else X.data
+    total, squares = (np.bincount(X.indices, v, G) for v in (X.data, X.data**2))
+    varies = np.maximum(squares - total**2 / n, 0.0)
+    unit = np.where(varies > 1e-12 * squares, 1.0 / np.sqrt(np.where(varies > 0.0, varies, 1.0)), 0.0)
+    there = sp.csr_matrix(((X.data > 0.0).astype(np.float64), X.indices, X.indptr), shape=X.shape)
+    often = np.bincount(X.indices, there.data, G)
+    unit_there = np.where((often > 0.0) & (often < n), 1.0 / np.sqrt(np.maximum(often * (1.0 - often / n), 0.5)), 0.0)
+    whole, genes, cls = row_sums(X, y), X.T.tocsr(), np.empty((n, 2), dtype=np.int64)
+    of_cell = whole[genes.indices] / max(float(whole.max()), 1e-300)
+    known = np.column_stack([row_sums(genes, v) for v in (genes.data, genes.data**2, genes.data * of_cell, genes.data * of_cell**2)])
+    half = np.unique(known, axis=0, return_inverse=True)[1].ravel() % 2                  # every second one of them in order; those that are told apart by nothing stay together
+    for h in range(2):
+        other = half[X.indices] != h
+        much, many, even = (np.bincount(row[other], v[other], n) for v in (y, (y > 0.0).astype(np.float64), y * y))
+        F = np.column_stack([whole, many, much**2 / np.where(even > 0.0, even, 1.0)])
+        F = F / np.maximum(np.abs(F).max(axis=0), 1e-300)
+        F -= F.mean(axis=0)
+        Q, s, _ = np.linalg.svd(F, full_matrices=False)
+        Q = Q[:, s > 1e-6 * max(float(s[0]), 1e-300)] if s[0] > 1e-9 else Q[:, :0]
+        goes = np.vstack([(X.T @ Q) * unit[:, None], (there.T @ Q) * unit_there[:, None]])
+        told = Q @ np.linalg.eigh(goes.T @ goes)[1][:, -1] if Q.shape[1] else np.zeros(n)
+        way = F.T @ told
+        told *= -1.0 if way[np.argmax(np.abs(way))] < 0.0 else 1.0                           # more is more
+        told = np.round(told / max(float(np.abs(told).max()), 1e-300), 9)                    # what differs by rounding only is the same
+        edges = np.unique(np.sort(told)[:: max(1, int(np.sqrt(n)))])
+        cls[:, h] = np.unique(np.searchsorted(edges, told, side="right"), return_inverse=True)[1].ravel()
+    return cls, half
 
 
 def _tree_basis(coords: np.ndarray, codes: np.ndarray, order: np.ndarray, rng: np.random.Generator, columns: int) -> sp.csc_matrix:
@@ -441,15 +494,23 @@ def _residuals_of_counts(arrays: Arrays, finest: Level, sections: list[slice], X
     U0_2, links = U0 * U0, finest.touched / np.maximum(finest.touched - 1.0, 1.0)
     half0 = xp.where(arrays.put(finest.touched[:, None]) > 1.0, 0.5 * arrays.put(links[:, None]) * (U0_2 + finest.walk(U0_2, 1) - 2.0 * U0 * finest.walk(U0, 1)), U0_2)
 
+    # What two neighbours differ by is the variance of both: so it is held against what both have of the depth
+    of_all = [np.ones(len(depth)), np.zeros(len(depth)), np.zeros(len(depth))]
+    for cells in sections:
+        L = depth[cells] / max(float(depth[cells].mean()), 1e-300)
+        of_all[0][cells], of_all[1][cells], of_all[2][cells] = L > 0.0, L, L * L
+    of_all = np.column_stack(of_all)
+    both = np.where(finest.touched[:, None] > 1.0, 0.5 * links[:, None] * (of_all + arrays.get(finest.walk(arrays.put(of_all), 1))), of_all).astype(np.float64)
+
     U = arrays.xp.zeros_like(X)
     counting_c0, counting_c1 = [], []
     for i, cells in enumerate(sections):
         Xs, d = X[cells], depth[cells]
         L = d / max(float(depth[cells].mean()), 1e-300)
-        h0_s = half0[cells]
-        r1_0 = arrays.sums(arrays.put(L[:, None]) * h0_s) - counting0[i] * float(L @ L)
-        r2_0 = arrays.sums(arrays.put((L * L)[:, None]) * h0_s) - counting0[i] * float(L @ (L * L))
-        a0, b0 = _two_shares(L, L * L, r1_0, r2_0)
+        h0_s, (_, b1, b2) = half0[cells], both[cells].T
+        r1_0 = arrays.sums(arrays.put(b1[:, None]) * h0_s) - counting0[i] * float(b1 @ b1)
+        r2_0 = arrays.sums(arrays.put(b2[:, None]) * h0_s) - counting0[i] * float(b1 @ b2)
+        a0, b0 = _two_shares(b1, b2, r1_0, r2_0)
         v_lin = a0 + counting0[i]
         v_quad = b0 * float(np.mean(L * L))
         eta = np.clip(v_quad / np.maximum(v_lin + v_quad, 1e-12), 0.0, 1.0)
@@ -481,11 +542,9 @@ def _residuals_of_counts(arrays: Arrays, finest: Level, sections: list[slice], X
         L = d / max(float(d.mean()), 1e-300)
         L2 = L * L
         c0_i, c1_i = counting_c0[i], counting_c1[i]
-        hs = half[cells]
-        rhs0 = arrays.sums(arrays.put(one[:, None]) * hs) - c0_i * float(one @ one) - c1_i * float(L @ one)
-        rhs1 = arrays.sums(arrays.put(L[:, None]) * hs) - c0_i * float(one @ L) - c1_i * float(L @ L)
-        rhs2 = arrays.sums(arrays.put(L2[:, None]) * hs) - c0_i * float(one @ L2) - c1_i * float(L @ L2)
-        e0, e1, e2 = _three_shares(one, L, L2, rhs0, rhs1, rhs2)
+        hs, B = half[cells], both[cells].T
+        rhs = [arrays.sums(arrays.put(b[:, None]) * hs) - c0_i * float(B[0] @ b) - c1_i * float(B[1] @ b) for b in B]
+        e0, e1, e2 = _three_shares(*B, *rhs)
         share[i] = np.stack([
             (e0 + c0_i) * float(np.mean(one)),
             (e1 + c1_i) * float(np.mean(L)),
@@ -588,12 +647,18 @@ def _find_svgs_impl(
             gene_names = g_p
     elif X is None:
         raise ValueError("X is required unless the first argument is a .pbx spatial source.")
+    X = X if sp.issparse(X) else np.asarray(X)
+    if X.ndim != 2:
+        raise ValueError(f"X must be a matrix, cells x genes, not of shape {X.shape}.")
     N, G = X.shape
     if N != dec.N:
         raise ValueError(f"X has {N} rows but SpatialComplex has {dec.N} cells.")
+    if not np.isfinite(np.sum(X.data if sp.issparse(X) else X, dtype=np.float64)) and not np.all(np.isfinite(X.data if sp.issparse(X) else X)):
+        raise ValueError("Expression matrix X contains NaN or Inf values.")
     gene_names = np.array([f"gene_{g}" for g in range(G)]) if gene_names is None else np.asarray(gene_names)
 
     # What kind of numbers these are
+    classes, half = np.zeros((N, 1), dtype=np.int64), np.zeros(G, dtype=np.int64)
     if sp.issparse(X):
         X = X.tocsc(copy=True)
         X.sum_duplicates()
@@ -604,14 +669,19 @@ def _find_svgs_impl(
     zero_one = bool(_allow_count_model and state_basis is None and not counts and is_binary_count_matrix(X))
     if _allow_count_model and state_basis is None and (not counts) and (not zero_one):
         X, counts = maybe_recover_counts(X)
-        if not counts and (totals := OfTotals.of(Y := in_one_form(X))) is not None:
-            X = totals(Y)                                                # how much was seen of a cell is not what it expresses
+        if not counts:                                                   # how much was seen of a cell is not what it expresses
+            Y = in_one_form(X)
+            if (totals := OfTotals.of(Y)) is not None:
+                X, (classes, half) = totals(Y), _seen_equally(Y, totals.bend)
+            elif (above := _above_least(X)) is not None:
+                classes, half = _seen_equally(in_one_form(above), 0.0)
         if sp.issparse(X):
             X = X.tocsc()
     undivided = counts or zero_one
     if undivided and not sp.issparse(X):
         X = sp.csc_matrix(X)
 
+    dec = dec.facing(X)
     # All cells in spatial order, sample by sample (cells at one place by their counts): the order of the input cannot matter, and neighbours are close
     # in memory.
     squares = np.zeros(N)
@@ -621,7 +691,8 @@ def _find_svgs_impl(
     else:
         squares += np.einsum("ij,ij->i", X, X, dtype=np.float64)
     total = np.asarray(X.sum(axis=1, dtype=np.float64)).ravel()
-    order = canonical_cell_order(dec.place, dec.sample_codes, tie_key=np.round(total, 8) + 1e-3 * np.round(np.sqrt(np.maximum(squares, 0.0)), 8))
+    key = np.column_stack([np.round(total, 8) + 1e-3 * np.round(np.sqrt(np.maximum(squares, 0.0)), 8), classes])           # two cells at one place may differ in nothing but how much was seen
+    order = canonical_cell_order(dec.place, dec.sample_codes, tie_key=np.unique(key, axis=0, return_inverse=True)[1].ravel() if classes.any() else key[:, 0])
     if sp.issparse(X):
         rank = np.empty(N, dtype=X.indices.dtype)
         rank[order] = np.arange(N)
@@ -634,7 +705,7 @@ def _find_svgs_impl(
         rank_e[order] = np.arange(N)
         ends_e = np.sort(rank_e[dec.edges], axis=1)
         edge_integrity = np.asarray(edge_integrity, dtype=np.float64)[np.lexsort((ends_e[:, 1], ends_e[:, 0]))]
-    dec, total = dec.taken_in(order), total[order]
+    dec, total, classes = dec.taken_in(order), total[order], classes[order]
     state_basis = None if state_basis is None else np.asarray(state_basis)[order]
     sections = [slice(int(cells[0]), int(cells[-1]) + 1) for cells in dec.sample_indices]
     arrays = Arrays(dec.device == "cuda")
@@ -742,7 +813,12 @@ def _find_svgs_impl(
             U = arrays.put(U)
         else:
             Xb, measured = _standard(dec, sections, Xb, state_basis)
-            U = arrays.put(Xb)
+            S = np.zeros(Xb.shape, dtype=np.float32)
+            for h in np.unique(half[a:b]):
+                genes = half[a:b] == h
+                for i, cells in enumerate(sections):
+                    S[np.ix_(np.arange(cells.start, cells.stop), genes)] = measured[i, genes] * _normal_scores(Xb[cells][:, genes], np.unique(classes[cells, h], return_inverse=True)[1].ravel())
+            U = arrays.put(S)
         testable = measured.any(axis=0)
         if not testable.any():
             return P
@@ -771,18 +847,14 @@ def _find_svgs_impl(
                 S[cells] = arrays.put(measured[i][None]) * _balanced(arrays, X_[cells], np.sqrt(depth[cells]))
             spots = among_like_cells(S, measured, balanced=True)
         else:
-            S = np.empty(Xb.shape, dtype=np.float32)
-            for i, cells in enumerate(sections):
-                S[cells] = measured[i] * _normal_scores(Xb[cells])
-            S = arrays.put(S)
-            spots = in_like_places(S, measured, balanced=False)
+            spots = in_like_places(U, measured, balanced=False)
         P[len(bands) : -1] = spots
 
-        marks, parts, there = U if undivided else S, np.ones((len(sections), b - a)), np.zeros((len(sections), b - a), dtype=bool)
+        parts, there = np.ones((len(sections), b - a)), np.zeros((len(sections), b - a), dtype=bool)
         for i, (grid, waves, mean, law, products) in enumerate(spectra):
             j = np.flatnonzero(measured[i])
             if law.M and len(j):
-                f = marks[sections[i]][:, arrays.index(j)]
+                f = U[sections[i]][:, arrays.index(j)]
                 share = shares[i, j] / shares[i, j].sum(axis=1, keepdims=True) if undivided else np.ones((len(j), 1))
                 power = grid.power_spectrum_batch(f, device=dec.device, mean=mean)[:, waves]
                 parts[i, j], there[i, j] = np.clip(law.min_pvalues(power, share, arrays.get(products @ (f * f)).T), 1e-300, 1.0), True

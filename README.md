@@ -10,16 +10,16 @@ SOLSTICE finds spatial tissue regions, spatially variable genes, and cell-cell s
 
 ![SOLSTICE benchmarks across 15 real slides, scaling, and controls](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig_benchmarks.png)
 
-- **Accurate domains without being told how many:** On 15 public slides of human and mouse cortex, SOLSTICE infers the number of domains itself and reaches a median adjusted Rand index (ARI, 1 = identical to the expert annotation) of **0.60**. That is 0.11 to 0.42 above STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden. Given the number, it reaches **0.66**. In other tissues, where every method is given the number, accuracy is about level with BANKSY and Scanpy + Leiden.
-- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **8.1 seconds** and **0.60 GiB** of memory on 8 CPU threads. A simulated tissue of 2 million cells and 5,000 genes, 1% of the values nonzero, takes **6.1 minutes** and **13 GiB** on 8 threads of an AMD EPYC processor; denser data takes longer.
+- **Accurate domains without being told how many:** On 15 public slides of human and mouse cortex, SOLSTICE infers the number of domains itself and reaches a median adjusted Rand index (ARI, 1 = identical to the expert annotation) of **0.61**. That is 0.12 to 0.43 above STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden. Given the number, it reaches **0.67**. In other tissues, where every method is given the number, accuracy is about level with BANKSY and Scanpy + Leiden.
+- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **8.2 seconds** and **0.60 GiB** of memory on 8 CPU threads. A simulated tissue of 2 million cells and 5,000 genes, 1% of the values nonzero, takes **6.1 minutes** and **12 GiB** on 8 threads of an AMD EPYC processor; denser data takes longer.
 - **Few false discoveries:** No false call in 480 control runs (tissue without structure, uneven sequencing depth, mixed cell sizes, shuffled, rotated and mirrored tissue), and about 1 false split per 100 runs on correlated random noise, alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
 
 ## Cell-Cell Signaling
 
 ![SOLSTICE signaling across public tools, null tissues, planted responses, melanoma interferon, range, and runtime](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig2_signaling.png)
 
-- **Calibrated across multi-type tissues:** Comparing cells matched by kind, state, depth, surroundings, and place cuts multi-type null calls from **22–30% to 2–6%** while outperforming LIANA+ and SpatialDM on real MERFISH and Visium co-localization (**3–4%** unrelated calls vs **100%** planted detection).
-- **Finds both rising and falling responses:** Detects inhibitory targets (**93%** MERFISH, **64%** Visium) and target-free responses across all genes, scaling 16 pairs on 640,000 cells in about **10 minutes** on 8 CPU threads and 16-section cohorts of 175,000 cells in **7 minutes**.
+- **Calibrated across multi-type tissues:** Comparing cells matched by kind, state, depth, surroundings, and place cuts multi-type null calls from **22–30% to 1–6%** while outperforming LIANA+ and SpatialDM on real MERFISH and Visium co-localization (**3%** unrelated calls vs **93–100%** planted detection).
+- **Finds both rising and falling responses:** Detects inhibitory targets (**93%** MERFISH, **64%** Visium) and target-free responses across all genes, and tells how far a ligand reaches to within about 15% beyond direct contact. On 640,000 cells, 16 pairs take **7 to 12 minutes** on 8 CPU threads, depending on the machine; 256 pairs in a 16-section cohort of 175,000 cells take about **8 minutes** on 30 threads.
 
 ## Tissue Geometry
 
@@ -28,7 +28,7 @@ SOLSTICE models transport directly on the cellular tissue mesh rather than strai
 ## Install
 
 ```bash
-pip install solstice-spatial              # CPU; prebuilt C++17 kernels on Linux x86-64 (Python 3.10–3.14)
+pip install solstice-spatial              # CPU; prebuilt C++17 kernels for Linux and macOS, x86-64 and ARM (Python 3.10–3.14)
 pip install "solstice-spatial[anndata]"   # optional AnnData / Scanpy integration
 pip install "solstice-spatial[cuda]"      # optional PyTorch CUDA acceleration
 ```
@@ -62,16 +62,16 @@ For raw NumPy arrays and SciPy sparse matrices, pass `(X, coords)` directly to `
 
 ## How It Works
 
-SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph from the tissue geometry, so rotating, mirroring, rescaling, or reordering cells does not change the result (for perfectly regular grids, see below). It separates local cell-state variation from sequencing depth and spatial scale using Discrete Exterior Calculus diffusion operators, merges multi-scale neighborhood partitions into coherent tissue domains while automatically choosing the number of regions, and calibrates spatial gene and signaling p-values against matched null distributions directly on the tissue mesh.
+SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph from the tissue geometry, so rotating, mirroring, rescaling, or reordering cells does not change the result, on rectangular arrays of evenly spaced square or hexagonal spots as well. It separates local cell-state variation from sequencing depth and spatial scale using Discrete Exterior Calculus diffusion operators, merges multi-scale neighborhood partitions into coherent tissue domains while automatically choosing the number of regions, and calibrates spatial gene and signaling p-values against matched null distributions directly on the tissue mesh.
 
 ## Limitations & Tradeoffs
 
 - **Correlated random noise:** On pure correlated Gaussian noise with no spatial domains, automatic domain-count selection produces roughly 1 false split per 100 runs. None of 48 structureless slides of 65,000 cells is split, whether raw counts or normalized values with very uneven depth are passed.
-- **Perfectly regular grids:** On a rectangle or hexagon of evenly spaced spots that is its own mirror image, p-values of spatial genes and signaling can change when the tissue is rotated or mirrored, and a few cells can change their domain. Real tissue outlines were not affected in our tests.
-- **Pass counts where you have them:** Exact counts are recovered from log-normalized and gene-scaled values. Where that is impossible, as in noisy or denoised values, cells are brought to one total, and strong noise can still make genes look spatial.
+- **Rotation:** Results are identical after rotation when coordinates are kept in double precision. Rotated in 32-bit floats they are rounded on the way, and some cells can change their domain. The same can happen where the outline of the tissue is a regular hexagon.
+- **Pass counts where you have them:** Exact counts are recovered from log-normalized and gene-scaled values. Where that is impossible, as in noisy or denoised values, cells are brought to one total and compared with cells of which as much was seen. Where depth rises five-fold across a tissue of 65,000 cells, about 1 in 10 genes without a pattern is still called at 2% noise, and about 7 in 10 at 10%.
 - **Narrow gaps in 3D:** Two sheets of cells that face each other across an empty gap of less than about two cell spacings are still linked.
 - **Many domains take longer:** Where 12 or more domains are found, the tissue is looked at a second time in finer detail; a simulated tissue with 108 domains took about 7 times as long as when at most 32 were looked for.
-- **Signaling memory, range & flipping slopes:** Large signaling runs use more memory (8 to 12 GB at 640,000 cells), long ligand ranges compress modestly (~1.5x), and spatially flipping receptor slopes still trigger 8–19% false calls at p < 0.05.
+- **Signaling memory, contact range & flipping slopes:** Large signaling runs use more memory (8 to 12 GB at 640,000 cells), and a ligand that acts by contact only is read as reaching about a third farther than it does. Where a receptor works in opposite ways in different places, 0–5% of null pairs are called at p < 0.05, but 15–18% if the ligand is a smooth field over the tissue.
 
 ## Citation & License
 

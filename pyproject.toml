@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solstice-spatial"
-version = "0.27.0"
+version = "0.28.0"
 description = "Unified zero-tuning spatial operator framework for tissue domains, calibrated spatially variable genes, and physics-informed causal cell-cell communication"
 readme = "README.md"
 license = "MIT"
@@ -41,6 +41,9 @@ dev = ["pytest>=7.4", "matplotlib>=3.8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.exclude-package-data]
+solstice = ["*.cpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

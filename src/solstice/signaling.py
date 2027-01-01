@@ -43,7 +43,7 @@ from scipy.stats import binom, chi2, norm
 from scipy.stats import t as student
 
 import re
-from .canonical import bh_fdr, canonical_cell_order, in_one_order, maybe_recover_counts
+from .canonical import bh_fdr, canonical_cell_order, compact_groups, in_one_order, is_raw_integer_counts, maybe_recover_counts
 from .domains import _block_krylov_svd
 from ._lr_resources import get_lr_resource
 from ._pbx import is_pbx_source, load_pbx
@@ -51,6 +51,7 @@ from .geometry import SpatialComplex
 from .solver import blocks_of, cores, share_out, trim_heap, use_threads
 
 REACHES = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)                                           # steps from cell to cell by which a ligand may spread
+FARTHER = (1024, 2048)                                                                      # and by which it may beyond these, when its range is told
 AROUND = (1, 4, 16)                                                                         # steps from cell to cell to a cell's surroundings
 NEAREST = (4, 16, 64)                                                                       # how crowded it is: how far away these nearest cells are
 KINDS = 2.0                                                                                 # groups of alike cells, against the square root of the number of cells
@@ -567,6 +568,7 @@ class _Apart:
 
     def __init__(self, place: np.ndarray, codes: np.ndarray):
         n, d = place.shape
+        self.place, self.codes = place, codes
         x = place - np.stack([place[codes == s].min(axis=0) for s in range(int(codes.max()) + 1)])[codes]
         layers, wide = int(codes.max()) + 1, x.max(axis=0)
         spacing = float(np.max((np.cumprod(np.sort(wide)[::-1]) * layers / n) ** (1.0 / np.arange(1, d + 1)))) or 1.0      # a direction in which it is flat needs no points
@@ -580,7 +582,7 @@ class _Apart:
         steps = [np.minimum(np.arange(m), m - np.arange(m)) for m in self.shape[1:]]
         near = reduce(np.multiply.outer, [np.maximum(1.0 - s * spacing / (w + spacing), 0.0) for s, w in zip(steps, wide)])      # the farther apart, the fewer pairs: they count less
         self.near, self.close = near.reshape(-1, 1).astype(np.float32), reduce(np.logical_and.outer, [s <= 2 for s in steps]).ravel()
-        self.pairs = self._pairs(self._waves(np.ones((n, 1)), np.float64), np.array([n]))
+        self.pairs, self.cut = self._pairs(self._waves(np.ones((n, 1)), np.float64), np.array([n])), {}
 
     def _waves(self, F: np.ndarray, kind=np.float32) -> np.ndarray:
         """Layers x waves x columns."""
@@ -596,6 +598,27 @@ class _Apart:
     def _in_rings(self, power: np.ndarray) -> np.ndarray:
         """Of waves that are sorted: added up in every ring."""
         return np.add.reduceat(self.twice * power, self.first, axis=0, dtype=np.float64)
+
+    def turns(self, T: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """
+        A receptor that hears a ligand makes a response rise wherever it is, or fall wherever it is. If the terms T of a response with it add up to much in some places and to much of the
+        other sign in others, the slope is a field that changes its sign: how many times as far as by chance strays a sum with it then? As told by the smaller of the two, in places of the
+        size at which this stands out most, beyond two standard errors; 0 if it does not. And how uncertain is it, as a relative variance.
+        """
+        most, few = np.ones(T.shape[1]), np.ones(T.shape[1])
+        size, chance = LEAF, np.maximum(np.sum(T**2, axis=0, dtype=np.float64), 1e-300)
+        while len(T) >= 8 * size:
+            if size not in self.cut:                                                        # the places are the same for every pair
+                o, part, _ = compact_groups(self.place, self.codes, np.arange(len(T)), size)
+                first = np.flatnonzero(np.r_[True, (np.diff(self.codes[o]) != 0) | (np.diff(part) != 0), True])
+                self.cut[size] = sp.csr_matrix((np.ones(len(T), dtype=np.float32), o, first), shape=(len(first) - 1, len(T)))
+            sums = self.cut[size] @ T
+            many = len(sums)
+            up, down = np.sum(np.maximum(sums, 0.0) ** 2, axis=0, dtype=np.float64), np.sum(np.minimum(sums, 0.0) ** 2, axis=0, dtype=np.float64)
+            more = 2.0 * np.minimum(up, down) / chance - 2.0 * np.sqrt(2.0 / many)
+            few, most = np.where(more > most, 2.0 / many, few), np.maximum(more, most)
+            size *= 2
+        return np.where(most > 1.0, most, 0.0), few                                         # nothing is told where it does not turn
 
     def strays(self, F, r: np.ndarray, G: np.ndarray, answer: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """
@@ -774,8 +797,8 @@ class _Steep:
     accident times the ligand around strays by more than chance. By how much, is seen when all else that is known of the cells is in the place of the ligand, or fields that are as smooth.
     """
 
-    def __init__(self, receptor: np.ndarray, ligand: np.ndarray, answer: np.ndarray, among: _Alike, left: np.ndarray, apart: _Apart):
-        self.receptor, self.ligand, self.answer, self.known, self.left, self.apart = receptor, ligand, answer, among.known, left, apart
+    def __init__(self, receptor: np.ndarray, ligand: np.ndarray, answer: np.ndarray, among: _Alike, left: np.ndarray, apart: _Apart, given: np.ndarray):
+        self.receptor, self.ligand, self.answer, self.known, self.left, self.apart, self.given = receptor, ligand, answer, among.known, left, apart, given
         some = receptor * among.known.times(np.random.default_rng([8, 53]).choice([-1.0, 1.0], (among.known.Z.shape[1], PROBES)))
         self.some, self.size = among.out(some), np.sum(some**2, dtype=np.float64)
 
@@ -797,7 +820,11 @@ class _Steep:
 
     def in_place(self, F: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """How many times as far as by chance, for every response with every exposure, for the slope is a field over the tissue; and how uncertain that is."""
-        return self.apart.strays(self._rest(F), self.receptor, self.ligand, self.answer)
+        times, few = self.apart.strays(self._rest(F), self.receptor, self.ligand, self.answer)
+        more = F.shape[1] - self.given.shape[1]                                             # how far responses stray is one more response, of which no turning is known
+        turns, of_few = (np.concatenate([v, np.full(more, none)])[:, None] for v, none in zip(self.apart.turns(self.receptor * self.given), (0.0, 1.0)))
+        turns = turns * (np.arange(times.shape[1]) > 0)                                     # but not for what a cell meets at its contacts, which is no smoother than cells are
+        return np.maximum(times, turns), np.where(turns > times, of_few, few)
 
 
 class _Exposure:
@@ -827,7 +854,7 @@ class _Exposure:
 
     def fitted(self, simply: np.ndarray, rest: np.ndarray):
         """The columns to which a response is fitted, in one more tree, and what the tree leaves of the responses."""
-        self.fit, self.simple = self.fit + self.given.T @ simply, self.simple + TREES * np.einsum("ij,ij->j", simply, simply)
+        self.fit, self.simple = self.fit + self.given.T @ simply, self.simple + TREES * _dot(simply, simply)
         self.large = self.large + rest**2 / np.float32(TREES)
 
     def closed(self) -> _Exposure:
@@ -890,8 +917,8 @@ class _Exposure:
             return S, np.maximum(V[0], 0.0) * growth, growth, few, 0.0
         known, plain = np.maximum(V[0] + V[1] + V[2] * self.kind, 0.0) * growth, np.maximum(sum(V), 0.0)
         far = [np.sqrt(_per(place, growth)) for place in (self.place[:, :q], self.place[:, q:])]      # a field strays as far as its own waves say, whatever neighbours share of the response
-        parts = [V[0] * far[0] ** 2, V[1] * far[0] * far[1], V[2] * far[1] ** 2]
-        field = np.maximum(sum(parts), 1e-3 * (parts[0] + parts[2]))
+        parts = [V[0] * far[0] ** 2, np.maximum(V[1], 0.0) * far[0] * far[1], V[2] * far[1] ** 2]      # that one part makes up for the other is seen from cell to cell, not of the field
+        field = sum(parts)
         few_waves = _per(((parts[0] + parts[1] / 2.0) * np.sqrt(self.few[:, :q]) + (parts[2] + parts[1] / 2.0) * np.sqrt(self.few[:, q:])) ** 2, field**2)      # the same waves tell all of it
         z2 = _unsure(_per(S**2, plain * growth), _per(field, plain), few_waves, float(len(self.rest)))
         said = np.where(S != 0.0, np.minimum(_per(z2 * known, S**2), 1.0), 1.0)
@@ -926,7 +953,7 @@ class _Exposure:
     def chance(self, law: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
         For every response with every exposure: how often chance makes the sum as large, how rare it could be at most, the sum in units of what chance makes of it, and how well the
-        exposure fits, as a correlation of what is left of both. law: how much more sums stray, all of them, and those from which much was taken (_Judges).
+        exposure fits, as a correlation of what is left of both, for walks and then for what diffuses (_diffusion). law: how much more sums stray, all of them, and those from which much was taken (_Judges).
         """
         S, V, growth, few, uneven = self.sums()
         if np.sum(self.left) < 1.0:                                                         # not one accident is left of so few cells: what is there is rounding
@@ -936,7 +963,9 @@ class _Exposure:
         self.shared = np.minimum(np.hypot(_per(shared, np.sqrt(V)), np.sqrt(uneven)), 1.0)    # so does a slope that is uneven: what it does to one it may do to all
         p, least = _law(S, V, *self.coins(growth))
         p = _heavy(p, few)
-        return p, least, _per(S, np.sqrt(V)), _per(self.fit, np.sqrt(np.outer(np.sum(self.large, axis=0), self.simple)))
+        walks = np.vstack([np.eye(self.fit.shape[1])[: len(REACHES)], _diffusion((REACHES + FARTHER)[: self.fit.shape[1]])])
+        size = np.outer(np.sum(self.large, axis=0), np.einsum("ij,jk,ik->i", walks, self.simple, walks))
+        return p, least, _per(S, np.sqrt(V)), _per(self.fit @ walks.T, np.sqrt(np.maximum(size, 0.0)))
 
     def together(self, which: slice, p: np.ndarray, least: np.ndarray) -> float:
         """
@@ -1164,13 +1193,25 @@ def _peak(fit: np.ndarray, lengths: np.ndarray) -> float:
     return float(np.exp((x[q - 1] + x[q]) / 2.0 + rise / max(rise - fall, 1e-300) * (x[q + 1] - x[q - 1]) / 2.0))
 
 
+def _diffusion(reaches: tuple) -> np.ndarray:
+    """
+    What spreads from a cell and is lost on the way has been under way for t steps with chance exp(-t / s) / s. As a mixture of walks of these lengths, for s of every one of them (mixtures x
+    walks): a walk stands for all that are nearer to it than to another one, on the scale of the logarithm.
+    """
+    s = np.asarray(reaches, dtype=np.float64)
+    ends = np.r_[0.0, np.sqrt(s[:-1] * s[1:]), np.inf]
+    return np.exp(-ends[:-1] / s[:, None]) - np.exp(-ends[1:] / s[:, None])
+
+
 def _capture_classes(dec: SpatialComplex, v: np.ndarray, rest: np.ndarray) -> tuple[np.ndarray, int]:
     """
     Cells in classes (number of every cell, number of classes) in which v has the same expectation, as far as that follows from how much of a cell was captured: from what was measured of
     its other genes (columns of rest) and of those of the cells around it, which share the place and tell its capture with less noise. As many classes as there are cells in each.
     """
+    rest = rest - rest.mean(axis=0)
+    rest = _per(rest, np.sqrt(np.mean(rest**2, axis=0)))
     near = dec.G0 @ rest
-    F = np.column_stack([np.ones(dec.N), rest, near, dec.G0 @ near])
+    F = np.column_stack([np.ones(dec.N), rest, rest**2, near, near**2, dec.G0 @ near])
     F = F / np.maximum(np.sqrt(np.mean(F**2, axis=0)), 1e-300)
     told = F @ np.linalg.lstsq(F, v, rcond=1e-9)[0]
     told = np.round(told / max(float(np.abs(told).max()), 1e-300), 9)                       # what differs by rounding only is the same
@@ -1188,7 +1229,7 @@ def _by_cell_type_table(
     """
     Which cell types bear a ligand and its receptor where they touch: for every sender and receiver type the mean product of the two over their contacts (score), and the chance (one-sided) of
     a sum so large if cells that were captured equally well traded what they express of the ligand among each other, and of the receptor, wherever they are and of whatever type. So neither a slope in depth
-    across the tissue nor deep cells side by side are evidence; that a type expresses the gene more than equally deep cells of other types is.
+    across the tissue nor deep cells side by side are evidence; that a sender expresses the ligand, and a receiver the receptor, more than equally deep cells of other types is.
 
     This is local enrichment at contacts and no more. Whether receptor-bearing cells respond to the ligand is what CCCResult.table says.
     """
@@ -1230,6 +1271,13 @@ def _by_cell_type_table(
         both = np.asarray(in_class @ (np.sqrt(var)[:, None] * A)).reshape(K, len(size), -1)
         return np.sum(each - both**2 / np.maximum(size, 1)[None, :, None], axis=1)
 
+    @lru_cache(maxsize=None)
+    def borne(genes: tuple[int, ...]) -> np.ndarray:
+        """The chance, for every type, that its cells have so much more of a gene than others that were captured equally well."""
+        v, mean, var, c, size = entity(genes)
+        by_chance = traded(np.ones((N, 1)), var, c, size, code)[:, 0]
+        return np.where(by_chance > 0.0, norm.sf((kind.T @ (v - mean)) / np.sqrt(np.where(by_chance > 0.0, by_chance, 1.0))), 1.0)
+
     rows: list[list[tuple]] = [[] for _ in pairs]
     for at in sorted(range(len(pairs)), key=lambda i: pairs[i][0]):                         # a ligand is looked up once for all its receptors
         l_idx, r_idx, _, label, l_name, r_name = pairs[at]
@@ -1244,6 +1292,8 @@ def _by_cell_type_table(
             var = traded(around, r_var, r_class, r_size, code) + traded(about, l_var, l_class, l_size, code).T + kind.T @ (r_var[:, None] * of(squares, l_var))
         some = (weight > 0.0) & (found > 0.0) & (var > 1e-18 * usual**2) & (var > 0.0)
         p = np.where(some, norm.sf((found - usual) / np.sqrt(np.where(some, var, 1.0))), 1.0)
+        # of a gene that is very high in one type any other is a partner: so the types have to bear what is said of them as well, each by itself (an intersection of tests, Berger 1982)
+        p = np.maximum(p, np.maximum(borne(r_idx)[:, None], borne(l_idx)[None, :]))
         score = np.where(weight > 0.0, found / np.where(weight > 0.0, weight, 1.0), 0.0)
         rows[at] = [(uniq[a], uniq[b], label, l_name, r_name, float(score[b, a]), float(p[b, a]), np.nan) for a in range(K) for b in range(K)]
     df = pd.DataFrame([row for of_pair in rows for row in of_pair], columns=ct_cols)
@@ -1310,6 +1360,9 @@ def _find_signaling_impl(
         if domains is None:
             from .domains import DomainModel
             domains = DomainModel(seed=0).fit(dec, X).domains
+        if X is X_p and is_raw_integer_counts(X):
+            from .anndata_io import _normalize_cp10k_log1p
+            X = _normalize_cp10k_log1p(X)                                                   # such files hold counts
     elif X is None:
         raise ValueError("Provide X, or pass a .pbx source as the first argument.")
     if domains is None:
@@ -1338,7 +1391,7 @@ def _find_signaling_impl(
     if not pairs:
         return CCCResult(pd.DataFrame(columns=columns), pd.DataFrame(), pd.DataFrame(columns=ct_cols), n_skipped_pairs=n_skipped)
     per_size = lambda X: _per(1.0, np.sqrt(np.asarray((X.astype(np.float64).power(2) if sp.issparse(X) else np.square(X, dtype=np.float64)).sum(axis=0)).ravel()))
-    holds, dec = np.asarray(X @ per_size(X)).ravel(), copy(dec)                             # sections, and cells at one place, by what they hold, in whatever units and of whatever name
+    holds, dec = np.asarray(X @ per_size(X)).ravel(), copy(dec.facing(X))                             # sections, and cells at one place, by what they hold, in whatever units and of whatever name
     dec.sample_codes = np.argsort(np.argsort(np.bincount(dec.sample_codes, holds)))[dec.sample_codes]
     order = canonical_cell_order(dec.place, dec.sample_codes, tie_key=holds)
     given, X = X, in_one_order(X, order, np.arange(G), np.float64)[0]
@@ -1354,8 +1407,8 @@ def _find_signaling_impl(
     judges, every = _Judges(cells, waves), _Genes(cells) if any(t is None for _, _, t, *_ in pairs) else None
     trim_heap()
     square = np.sum(dec.place**2, axis=1)                                                   # a ligand that diffuses, and is lost over a length, comes from as far
-    steps = [float(np.mean(a[:, -1] - 2.0 * np.sum(a[:, :-1] * dec.place, axis=1) + square)) for a in cells.around(np.column_stack([dec.place, square]), REACHES)]
-    lengths = dec.unit * np.sqrt(np.maximum(steps, 1e-300) / (2.0 * dec.ndim))
+    steps = [float(np.mean(a[:, -1] - 2.0 * np.sum(a[:, :-1] * dec.place, axis=1) + square)) for a in cells.around(np.column_stack([dec.place, square]), REACHES + FARTHER)]
+    lengths = dec.unit * np.sqrt(np.maximum(_diffusion(REACHES + FARTHER) @ steps, 1e-300) / (2.0 * dec.ndim))
 
     def of_given(exposure: _Exposure, law: tuple, targets: list[int]) -> tuple:
         """
@@ -1383,7 +1436,7 @@ def _find_signaling_impl(
             E = E.sure()
             p, least = every.look(E, law)
             p[asked] = 1.0
-            found.append((p, least, *np.zeros((2, G, len(REACHES))), np.repeat(E.alike, G, axis=0)))
+            found.append((p, least, np.zeros((G, len(REACHES))), np.zeros((G, len(REACHES) + E.fit.shape[1])), np.repeat(E.alike, G, axis=0)))
             del E
         while True:
             each = [_best(p, alike, least) for p, least, _, _, alike in found]
@@ -1405,7 +1458,7 @@ def _find_signaling_impl(
     of_one_size = lambda g: (cells.genes[:, g].toarray() - cells.mean[g]) * (cells.units[g] * np.sqrt(N))      # a gene in units of its spread; one that is the same everywhere is nothing
 
     def near_of(ligand: np.ndarray) -> np.ndarray:
-        near = np.hstack(cells.around(ligand, REACHES))
+        near = np.hstack(cells.around(ligand, REACHES + FARTHER))
         return (near - near.mean(axis=0)).astype(np.float32)
 
     def exposures(ligand: np.ndarray, receptor: np.ndarray, near: np.ndarray, trees, given: np.ndarray, strays: bool = False, beside: _Exposure | None = None) -> list[_Exposure]:
@@ -1418,6 +1471,7 @@ def _find_signaling_impl(
         trees, mine, apart, products, responses, far, q, many = list(trees), [], [], [0.0, 0.0], [], 0.0, len(REACHES), TREES // 2
         spared = cells.left if trees[0].whole else trees[0].left()
         here = waves if trees[0].whole else waves.again(trees[0], spared)                   # without a state that these genes make, cells are compared in another way
+        near, farther = np.split(near, [q], axis=1)
         whatever, through, own = _Exposure(here, given), _Exposure(here, given), joined(ligand, receptor, receptor * (ligand - ligand.mean()), near)
         if beside is not None:
             beside.waves = here
@@ -1425,15 +1479,15 @@ def _find_signaling_impl(
             mine.append(among.out(own))
             apart.append(_apart(mine[t]))
             of_receptor, of_near = mine[t][:, 1:2], mine[t][:, 3:]
-            left = among.out(joined(of_receptor * of_near, of_receptor * (near - of_near), receptor * near, given))
-            both, simply, Y = np.split(apart[t](left), [2 * q, 3 * q], axis=1)
+            left = among.out(joined(of_receptor * of_near, of_receptor * (near - of_near), receptor * near, receptor * farther, given))
+            both, simply, Y = np.split(apart[t](left), [2 * q, 3 * q + len(FARTHER)], axis=1)
             products[t // many] = products[t // many] + both / np.float32(many)
             through.fitted(simply, Y)
-            responses.append(left[:, 3 * q :].copy())
+            responses.append(left[:, 3 * q + len(FARTHER) :].copy())
             if strays:
                 far = far + np.mean(_per(Y[:, 1:] ** 2, np.mean(Y[:, 1:] ** 2, axis=0)), axis=1, keepdims=True) / np.float32(TREES)
             if not t:
-                through.judged(among, spared, mine[0], Y.copy(), _Steep(of_receptor, joined(of_near, near - of_near), simply.copy(), among, spared, far_apart))
+                through.judged(among, spared, mine[0], Y.copy(), _Steep(of_receptor, joined(of_near, near - of_near), simply[:, :q].copy(), among, spared, far_apart, responses[0]))
         far = far if strays else np.zeros((N, 0), dtype=np.float32)
         accidents = [np.mean([m[:, :2] for m in mine[half * many :][:many]], axis=0) for half in range(2)]
         squares = np.float32(0.0)
@@ -1458,7 +1512,7 @@ def _find_signaling_impl(
                 whatever.judged(among, spared, equal, answers)
                 if far.shape[1]:
                     through.given, through.rest = np.hstack([given, far]), np.hstack([through.rest, strayed])
-                through.fit = np.vstack([through.fit, np.zeros((far.shape[1], q))])
+                through.fit = np.vstack([through.fit, np.zeros((far.shape[1], through.fit.shape[1]))])
                 if beside is not None:
                     beside.judged(among, spared, equal[:, :1], borne)
             trees[t] = mine[t] = apart[t] = responses[t] = None
@@ -1518,11 +1572,12 @@ def _find_signaling_impl(
             p, least, t, _ = beside.chance(judges.laws[0])
             row["coloc_p_val"] = _best(np.where(t > 0.0, p / 2.0, 1.0 - p / 2.0), beside.alike, np.where(least < 1.0, least / 2.0, 1.0), sides=1)[0]
         row["ligand_p_val"], (row["p_val"], row["spread_p_val"], t, fit, which, each, tests, T, fits) = whatever[0], through
+        (fit, spread), (fits, spreads) = (np.split(f, [len(REACHES)], axis=-1) for f in (fit, fits))
         q, best = int(np.argmax(fit**2)), (np.arange(len(fits)), np.argmax(fits**2, axis=1))
-        row.update(t_stat=float(t[q]), effect_r=float(fit[q]), length_scale=_peak(fit**2, lengths))
+        row.update(t_stat=float(t[q]), effect_r=float(fit[q]), length_scale=_peak(spread**2, lengths))
         found = dict(pair=label, gene=names[genes[which]], p_val=each, q_val=tests, t_stat=T[best], effect_r=fits[best])
         trim_heap()
-        return row, pd.DataFrame(dict(**found, length_scale=[_peak(f**2, lengths) for f in fits]))
+        return row, pd.DataFrame(dict(**found, length_scale=[_peak(f**2, lengths) for f in spreads]))
 
     done = share_out(of_ligand, sorted({p[0] for p in pairs}), crew)
     done = sorted((o for part in done for o in part), key=lambda o: o[0])

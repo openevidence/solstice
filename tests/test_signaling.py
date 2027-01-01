@@ -187,7 +187,7 @@ def test_how_uneven_a_slope_is_can_be_seen_from_all_that_is_known():
     known, receptor = rng.standard_normal((n, many)).astype(np.float32), rng.standard_normal((n, 1)).astype(np.float32)
     group = halves(rng.normal(size=(n, 3)), 6, 0)
     alike = _Alike(group, _known(known), group, group >> 5, np.zeros((n, 1), dtype=np.float32))
-    steep = _Steep(receptor, receptor, np.zeros((n, 1), dtype=np.float32), alike, np.full(n, 0.9), None)
+    steep = _Steep(receptor, receptor, np.zeros((n, 1), dtype=np.float32), alike, np.full(n, 0.9), None, np.zeros((n, 0), dtype=np.float32))
     steep.beside(receptor)
     for size in (0.0, 1.0, 3.0):                                                            # of the slopes' spread, against that of chance
         F = rng.standard_normal((n, 400)) + receptor * (known @ rng.normal(0.0, np.sqrt(size / n), (many, 400)))
@@ -288,7 +288,7 @@ def test_a_look_that_finds_nothing_takes_nothing_away():
 @pytest.mark.parametrize("both_ways", [False, True])
 def test_planted_responses_are_found_and_others_are_not(both_ways):
     found, false = [], []
-    for seed in range(3):
+    for seed in range(6):                                                                   # of 24 such tissues about two in three are found; three tissues are too few to tell
         dec, X, kind = _tissue(seed, planted=8, both_ways=both_ways)
         table = find_signaling(dec, X, kind, _asked(8, 30, np.random.default_rng(seed))).table
         found += table.p_val[:8].tolist()

@@ -174,12 +174,12 @@ def _resolve_anndata_units(adata, layer: str | None = None, scaled: bool = True)
     X_in = adata.X
     if _is_raw_integer_counts(X_in):
         return X_in, True, "X", 0, None
-    # E6a(1): adata.layers["counts"]
+    # adata.layers["counts"]
     if "counts" in adata.layers:
         X_lay = adata.layers["counts"]
         if X_lay.shape == X_in.shape and _is_raw_integer_counts(X_lay):
             return X_lay, True, "layers['counts']", 0, None
-    # E6a(2): adata.raw.X (exact same shape and var_names)
+    # adata.raw.X (exact same shape and var_names)
     if adata.raw is not None:
         try:
             X_raw = adata.raw.X
@@ -188,7 +188,7 @@ def _resolve_anndata_units(adata, layer: str | None = None, scaled: bool = True)
                     return X_raw, True, "raw.X", 0, None
         except Exception:
             pass
-    # E6b: exact verified recovery from log1p(scale_i * C_ij) or linear (scale_i * C_ij)
+    # Exact verified recovery from log1p(scale_i * C_ij) or linear (scale_i * C_ij)
     log_base = None
     if "log1p" in adata.uns and isinstance(adata.uns["log1p"], dict):
         log_base = adata.uns["log1p"].get("base", None)
@@ -397,8 +397,8 @@ class SOLSTICE:
         cell_types: np.ndarray | None = None,
     ) -> CCCResult:
         with use_threads(self.n_threads):
-            pbx_new_slide = False
-            if is_pbx_source(X):
+            pbx_new_slide, from_pbx = False, is_pbx_source(X)
+            if from_pbx:
                 X_p, c_p, s_p, g_p = load_pbx(X, require_spatial=(coords is None))
                 X = X_p
                 if samples is None:
@@ -440,6 +440,8 @@ class SOLSTICE:
                 dec = self.complex_
                 dom = domains if domains is not None else self.domain_result_.domains
             gnames = gene_names if gene_names is not None else self.gene_names_
+            if from_pbx and is_raw_integer_counts(X):
+                X = _normalize_cp10k_log1p(X)                                               # such files hold counts
             return find_signaling(
                 dec, X, dom, lr_pairs, gene_names=gnames,
                 resource=resource, skip_missing=skip_missing, cell_types=cell_types,

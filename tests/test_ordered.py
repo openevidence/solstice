@@ -1,12 +1,31 @@
 """Native and portable arithmetic against the defining NumPy/SciPy operations."""
 from __future__ import annotations
 
+import platform
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
 from scipy.cluster.hierarchy import linkage
 
 from solstice import _cpu, consensus, resolution, solver
+
+
+EXACT = platform.machine().lower() in ("x86_64", "amd64")
+
+
+def _same(got, reference, computed_in=None):
+    """
+    The last digit as well, where SciPy rounds after every operation, as the kernels do everywhere. On other processors it was compiled to round once after a product and a sum: then the
+    two may differ by rounding, against the largest value (what is small may be left of large ones). computed_in: the precision of the terms, if not that of the sums.
+    """
+    got, reference = np.asarray(got), np.asarray(reference)
+    if EXACT:
+        np.testing.assert_array_equal(got, reference)
+        return
+    assert got.shape == reference.shape
+    near = 1e-5 if np.float32 in (got.dtype, reference.dtype, computed_in) else 1e-13
+    np.testing.assert_allclose(got, reference, rtol=near, atol=near * float(np.max(np.abs(reference), initial=0.0)))
 
 
 def _random(n, g, rng, dtype=float):
@@ -30,14 +49,28 @@ def test_ordered_products():
             for d in (1, 8, 19, 24, 32):
                 B = rng.normal(size=(d, 253)).T
                 Q = rng.normal(size=(len(rows), d))
-                np.testing.assert_array_equal(bands.product(B, rows, team=team), A[rows] @ B)
-                np.testing.assert_array_equal(bands.product(Q, rows, True, team), A[rows].T @ Q)
+                _same(bands.product(B, rows, team=team), A[rows] @ B)
+                _same(bands.product(Q, rows, True, team), A[rows].T @ Q)
             for lo, hi in ((0, 253), (200, 200), (33, 182), (252, 253)):
                 np.testing.assert_array_equal(bands.tile(lo, hi, rows), A[rows, lo:hi].toarray())
         with pytest.raises(IndexError):
             bands.product(B, np.array([1 << 32]))
     for a, b in zip((A.indptr, A.indices, A.data), (original.indptr, original.indices, original.data)):
         np.testing.assert_array_equal(a, b)
+
+
+def test_any_number_of_threads_gives_the_same_bits():
+    rng = np.random.default_rng(1801)
+    A, W = _random(337, 911, rng), abs(_random(337, 337, rng))
+    B, Q, inv = rng.normal(size=(911, 24)), rng.normal(size=(337, 24)), rng.random(337)
+    rows, W = rng.permutation(337), (W + W.T).tocsr()
+    first = None
+    for team in (1, 2, 3, 8):
+        bands = _cpu.Bands(abs(A), team)
+        now = [bands.product(B, rows, team=team), bands.product(Q, rows, True, team)] + ([bands.variation(inv, W, team)] if _cpu.native is not None else [])
+        first = first or now
+        for a, b in zip(now, first):
+            np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64])
@@ -52,7 +85,7 @@ def test_graph_forms_and_walk(dtype):
                              X.multiply(Y).sum(0).A1,
                              np.bincount(Y.indices, weights=Y.data**2, minlength=407),
                              Y.multiply(Z).sum(0).A1])
-        np.testing.assert_array_equal(op((lo, hi)), expected)
+        _same(op((lo, hi)), expected)
     for d in (1, 2, 3, 4, 5, 8, 16, 24, 25, 32, 53):
         F = rng.normal(size=(d, 193)).T.astype(dtype)
         # Preserve stored edge order. G.astype(dtype) can sort indices, so
@@ -63,7 +96,7 @@ def test_graph_forms_and_walk(dtype):
             expected = P @ expected
             got = solver.again(G, F, turns)
             assert got.dtype == dtype and got.flags.f_contiguous == F.flags.f_contiguous
-            np.testing.assert_array_equal(got, expected)
+            _same(got, expected)
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64])
@@ -97,7 +130,7 @@ def test_patch_moments():
             V = (W @ X)**2
             S = np.maximum((W @ (X * X)) - V, noise[a:b]) * spread[:, None]
             row += np.maximum(V / np.maximum(S, 1e-30) - 4.0, 0.).sum(axis=1, dtype=float)
-    np.testing.assert_array_equal(got, out)
+    _same(got, out, np.float32)
 
 
 def test_hierarchy_ties_weights_and_labels(monkeypatch):
@@ -105,7 +138,7 @@ def test_hierarchy_ties_weights_and_labels(monkeypatch):
     for d in (1, 3, 8, 20, 129, 257):
         for A in (rng.normal(size=(63, d)), rng.integers(4, size=(63, d)).astype(float)):
             got = _cpu.linkage(A, method="ward")
-            np.testing.assert_array_equal(got, linkage(A, method="ward"))
+            _same(got if EXACT else np.sort(got[:, 2]), linkage(A, method="ward") if EXACT else np.sort(linkage(A, method="ward")[:, 2]))      # which of equal ones comes first may hang on rounding
             at = consensus.branches(got, 7)
             w = rng.integers(1, 70, size=len(A)).astype(float)
             mass = resolution.ward_gains(A, w)
@@ -114,7 +147,7 @@ def test_hierarchy_ties_weights_and_labels(monkeypatch):
                 m.setattr(resolution, "native", None)
                 m.setattr(_cpu, "native", None)
                 np.testing.assert_array_equal(at, consensus.branches(got, 7))
-                np.testing.assert_array_equal(mass, resolution.ward_gains(A, w))
+                _same(mass, resolution.ward_gains(A, w))
 
 
 def test_lloyd_ties_and_scales(monkeypatch):
@@ -163,7 +196,7 @@ def test_lattice_merge_sizes():
     points = np.indices((13, 14)).reshape(2, -1).T.astype(float)
     for x in (points, np.zeros_like(points), np.repeat(points, 2, axis=0), points[rng.permutation(len(points))]):
         tree = _cpu.linkage(x, "ward")
-        np.testing.assert_array_equal(tree, linkage(x, method="ward"))
+        _same(tree if EXACT else np.sort(tree[:, 2]), linkage(x, method="ward") if EXACT else np.sort(linkage(x, method="ward")[:, 2]))
         sizes = [1] * len(x)
         for left, right, _, count in tree:
             sizes.append(sizes[int(left)] + sizes[int(right)])
@@ -207,8 +240,8 @@ def test_popular_and_unobserved_genes():
         B = _cpu.Bands(A, team)
         for start, stop in ((0, 17), (17, 1000), (18, 1889), (2009, 2111), (0, 2111)):
             np.testing.assert_array_equal(B.tile(start, stop), X[:, start:stop])
-        np.testing.assert_array_equal(B.product(V, team=team), A @ V)
-        np.testing.assert_array_equal(B.product(U, transpose=True, team=team), A.T @ U)
+        _same(B.product(V, team=team), A @ V)
+        _same(B.product(U, transpose=True, team=team), A.T @ U)
 
 
 @pytest.mark.parametrize("team", [1, 3])
@@ -238,10 +271,10 @@ def test_rate_variation_and_margins(team):
     diag = np.bincount(R.indices, weights=np.repeat(d, np.diff(R.indptr))*np.square(R.data), minlength=g)
     cross = np.asarray((W @ R).multiply(R).sum(axis=0)).ravel()
     ref = np.maximum(0., diag - cross)
-    np.testing.assert_array_equal(domains._local_rate_variation(X,inv,W), ref)
+    _same(domains._local_rate_variation(X,inv,W), ref)
     got = _cpu.Bands(X, team).variation(inv,W,team)
     if _cpu.native is not None:
-        np.testing.assert_array_equal(got, ref)
+        _same(got, ref)
 
 
 def test_nonadjacent_genes_have_bounded_scratch(monkeypatch):

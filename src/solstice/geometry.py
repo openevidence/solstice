@@ -21,6 +21,7 @@ Universal Production Architecture:
 """
 from __future__ import annotations
 import copy
+from itertools import combinations
 import numpy as np
 import scipy.sparse as sp
 from scipy.fft import fftfreq, rfftfreq, rfftn
@@ -30,7 +31,8 @@ from .solver import Smoother, blocks_of, cores, share_out, to_card, torch, use_t
 
 _QUERIES = 262_144                                                                          # places looked up at once: memory only
 _TILE = 16_384                                                                              # sites triangulated at once: memory and time only
-_GRAIN = 2.0**-20                                                                           # what places are rounded to in the frame of the tissue, in units of the spacing of its cells
+_ROUND = 2.0**-10                                                                           # what places are rounded to in the frame of the tissue, in units of the spacing of its cells
+_GRAIN = 2.0**-20                                                                           # by a few of these sites are shifted to say which simplices there are where several lie on one sphere
 
 
 def resolve_device(device: str = "auto") -> str:
@@ -77,6 +79,29 @@ def _over_copies(site: np.ndarray, n_sites: int, edges: np.ndarray, elen: np.nda
     )
 
 
+def _with_other_diagonals(S: np.ndarray, beside: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Triangles, and of what share each is there. Where four sites lie on one circle, as on a square grid, either diagonal between them would do, and which one is found hangs on how the grid
+    lies: so both are taken, each half. beside: the triangle across the side that faces each corner, or -1. Also every such diagonal, once.
+    """
+    far = np.empty(S.shape)
+    for k in range(3):
+        u, v = x[S[:, k - 2]] - x[S[:, k]], x[S[:, k - 1]] - x[S[:, k]]
+        far[:, k] = np.sum(u * v, axis=1) / np.maximum(np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]), 1e-300)
+    t, k = np.nonzero(beside >= 0)
+    other = beside[t, k]
+    k_ = np.argmax(beside[other] == t[:, None], axis=1)
+    on_circle = np.abs(far[t, k] + far[other, k_]) < 1e-9                                   # the angles that face the side make half a turn
+    t, k, other, k_ = t[on_circle], k[on_circle], other[on_circle], k_[on_circle]
+    alone = (np.bincount(t, minlength=len(S)) == 1)
+    once = (t < other) & alone[t] & alone[other]
+    t, k, other, k_ = t[once], k[once], other[once], k_[once]
+    a, b, p, q = S[t, k - 2], S[t, k - 1], S[t, k], S[other, k_]                            # sides ab before, pq as well
+    share = np.ones(len(S) + 2 * len(t))
+    share[np.concatenate([t, other, np.arange(len(S), len(share))])] = 0.5
+    return np.vstack([S, np.column_stack([p, q, a]), np.column_stack([p, q, b])]), share, np.sort(np.vstack([np.column_stack([a, b]), np.column_stack([p, q])]), axis=1)
+
+
 def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     """Exact 2D Gabriel-pruned Delaunay complex with non-negative finite-volume weights."""
     N = coords2d.shape[0]
@@ -103,7 +128,8 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
         except Exception:
             raise ValueError(f"2D spatial coordinates could not be triangulated: {exc}") from exc
 
-    simplices = ord_c[tri.simplices]
+    simplices, share, diagonals = _with_other_diagonals(tri.simplices, tri.neighbors, c_ord)
+    simplices, diagonals = ord_c[simplices], np.sort(ord_c[diagonals], axis=1)
     del tri
     e01, e12, e20 = simplices[:, [0, 1]], simplices[:, [1, 2]], simplices[:, [2, 0]]
     all_e = np.sort(np.vstack([e01, e12, e20]), axis=1)
@@ -113,6 +139,8 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     inv_pack = inv_pack.ravel()
     edges = all_e[uniq_i]
     n_uniq_e = len(edges)
+    either = np.ones(n_uniq_e)
+    either[np.searchsorted(pack[uniq_i], diagonals[:, 0].astype(np.int64) * N + diagonals[:, 1])] = 0.5
     del pack, all_e, uniq_i
 
     elen = np.linalg.norm(coords2d[edges[:, 1]] - coords2d[edges[:, 0]], axis=1)
@@ -145,10 +173,10 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
         dot_uv = du[:, 0] * dv[:, 0] + du[:, 1] * dv[:, 1]
         cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
         cot_k = 0.5 * np.clip(dot_uv / np.maximum(cross_uv, c_fl), 0.0, 20.0)
-        cot_sum += np.bincount(inv_pack[idx_k * n_tri : (idx_k + 1) * n_tri], weights=cot_k, minlength=n_uniq_e)
+        cot_sum += np.bincount(inv_pack[idx_k * n_tri : (idx_k + 1) * n_tri], weights=share * cot_k, minlength=n_uniq_e)
         del du, dv, dot_uv, cross_uv, cot_k
     del inv_pack
-    star1 = np.maximum(cot_sum[keep], 0.05) if len(edges) > 0 else np.empty(0, dtype=np.float64)
+    star1 = np.maximum(cot_sum[keep], 0.05 * either[keep]) if len(edges) > 0 else np.empty(0, dtype=np.float64)
     del cot_sum, keep
 
     tri_area = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
@@ -159,7 +187,7 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     good_tri = e_max_tri <= np.maximum(void_cut_glob, 2.2 * t_hmin)
     star0 = np.zeros(N, dtype=np.float64)
     if np.any(good_tri):
-        ta = tri_area[good_tri] / 3.0
+        ta = share[good_tri] * tri_area[good_tri] / 3.0
         st = simplices[good_tri]
         np.add.at(star0, st[:, 0], ta)
         np.add.at(star0, st[:, 1], ta)
@@ -172,8 +200,10 @@ def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
         gt = simplices[good_tri]
         ge = np.sort(np.vstack([gt[:, [0, 1]], gt[:, [1, 2]], gt[:, [2, 0]]]), axis=1)
         gpack = ge[:, 0].astype(np.int64) * N + ge[:, 1].astype(np.int64)
-        _, uidx, cnt_ge = np.unique(gpack, return_index=True, return_counts=True)
-        bnd = ge[uidx[cnt_ge == 1]]
+        gkey, uidx, of_ge = np.unique(gpack, return_index=True, return_inverse=True)
+        sides_ge = np.bincount(of_ge.ravel(), np.tile(share[good_tri], 3))
+        sides_ge[np.isin(gkey, diagonals[:, 0].astype(np.int64) * N + diagonals[:, 1])] = 2.0
+        bnd = ge[uidx[sides_ge < 1.25]]
         perim = float(np.sum(np.linalg.norm(coords2d[bnd[:, 1]] - coords2d[bnd[:, 0]], axis=1)))
     else:
         perim = 4.0 * np.sqrt(area)
@@ -382,7 +412,7 @@ def _delaunay_in_tiles(x: np.ndarray, h0: float, r_char: float):
         S = S[np.max([np.linalg.norm(p[S[:, b]] - p[S[:, a]], axis=1) for a, b in sides], axis=0) <= cut[near[S]].min(axis=1)]
         S = S[np.lexsort(S.T[::-1])]
         size = _flat_or_ball([p[S[:, k]] for k in corners])[0]
-        solid = size > _GRAIN * h0**d
+        solid = size > _ROUND * h0**d
         if n < N:
             _, centre, radius = _flat_or_ball([y[c] for c in near[S].T])
             centre += y[near[S[:, 0]]]
@@ -633,12 +663,12 @@ def _build_single_sample_geometry(raw_c: np.ndarray, device: str, operator: str,
     return edges, elen, star0, star1, measure, boundary, h0, L_omega, lams, op_mode
 
 
-def _tied_intrinsic_frame(pts: np.ndarray) -> np.ndarray:
-    """Canonical orthogonal frame for a centered point cloud with tied second moments via input-frame-free pivoted extremal Gram-Schmidt."""
+def _tied_intrinsic_frame(pts: np.ndarray) -> list[np.ndarray]:
+    """Canonical orthogonal frames for a centered point cloud with tied second moments via input-frame-free pivoted extremal Gram-Schmidt: all in which it looks the same."""
     n, d = pts.shape
     r = float(np.max(np.linalg.norm(pts, axis=1))) if n > 0 else 0.0
     if r <= 0.0 or d < 2:
-        return pts
+        return [pts]
     X = pts / r
     I = np.eye(d, dtype=np.float64)
     eps = float(np.finfo(np.float64).eps)
@@ -709,7 +739,7 @@ def _tied_intrinsic_frame(pts: np.ndarray) -> np.ndarray:
 
     visit([])
     if aborted or not candidates:
-        return pts
+        return [pts]
     best_key, best_ys = None, []
     for Y in candidates:
         Q = np.rint(Y / q_key) * q_key
@@ -720,18 +750,21 @@ def _tied_intrinsic_frame(pts: np.ndarray) -> np.ndarray:
         elif key == best_key:
             if not any(float(np.max(np.abs(Y - prev))) <= 1e-7 for prev in best_ys):
                 best_ys.append(Y)
-    if len(best_ys) != 1:
-        return pts
-    return best_ys[0] * r
+    if len(best_ys) > 1 and d > 2:                                                          # as a cube of a grid: it stays as it lies
+        return [pts]
+    half = np.pi / max(len(best_ys) // 2, 1) if len(best_ys) > 1 else 0.0                   # a square has its axes across its sides, not towards its corners
+    return [Y @ np.array([[np.cos(half), -np.sin(half)], [np.sin(half), np.cos(half)]]) * r if half else Y * r for Y in best_ys]
 
 
-def _own_frame(x: np.ndarray, section: np.ndarray) -> tuple[np.ndarray, float]:
+def _own_frame(x: np.ndarray, section: np.ndarray) -> tuple[np.ndarray, float, list[list[np.ndarray]]]:
     """
     The cells in a frame of the tissue's own, and its unit of length. However a section lay under the microscope, turned, as its mirror image or measured in other units, the same
     numbers come out: its longest direction is the first axis (or pivoted extremal directions when second moments tie), every axis points to the side on which cells lie farther out,
-    the unit is about the distance between cells, and places are rounded to a millionth of that. In a stack of serial sections z stays z.
+    the unit is about the distance between cells, and places are rounded to a thousandth of that: far more than what turning adds, so that hardly any coordinate lies where the two
+    round differently. In a stack of serial sections z stays z. A section that is its own mirror image, as a full grid of spots, has several such frames, in which other cells come to lie
+    in the same places: also the matrices that lead from one to the others, for every section (see SpatialComplex.facing).
     """
-    own, units = np.empty_like(x), []
+    own, units, frames, at = np.empty_like(x), [], [], []
     for s in range(int(section.max()) + 1):
         here = np.flatnonzero(section == s)
         here = here[canonical_cell_order(x[here])]                                          # sums run over the cells as they are sorted: whatever order they come in, not a bit changes
@@ -740,26 +773,46 @@ def _own_frame(x: np.ndarray, section: np.ndarray) -> tuple[np.ndarray, float]:
         c, d = (c, x.shape[1]) if stack is None else (stack, 2)
         size, V = np.linalg.eigh(c[:, :d].T @ c[:, :d])
         if np.all(np.diff(size) > 1e-7 * max(float(size[-1]), 1e-300)):
-            c[:, :d] = c[:, :d] @ (V * np.sign(V[np.abs(V).argmax(axis=0), np.arange(d)]))[:, ::-1]
+            turned = [c[:, :d] @ (V * np.sign(V[np.abs(V).argmax(axis=0), np.arange(d)]))[:, ::-1]]
         else:
-            c[:, :d] = _tied_intrinsic_frame(c[:, :d])
-        r2 = np.sum(c[:, :d] ** 2, axis=1)
-        for k in range(c.shape[1]):
-            col = c[:, k]
-            scale3 = np.sum(np.abs(col) ** 3)
-            for mom, ref in (
-                (np.sum(col ** 3), scale3),
-                (np.sum(col * r2), np.sum(np.abs(col) * r2)),
-                (np.sum(col ** 5), np.sum(np.abs(col) ** 5)),
-            ):
-                if abs(mom) > 1e-7 * ref:
-                    if mom < 0.0:
-                        c[:, k] = -col
-                    break
-        own[here] = c
-        units.append(_site_scales(c[:, :d])[0])
-    unit = max(float(np.median(units)), 1e-300)
-    return np.rint(own / unit * 2.0**20) / 2.0**20, unit
+            turned = _tied_intrinsic_frame(c[:, :d])
+        may = []
+        for y in turned:
+            y, either = np.hstack([y, c[:, d:]]), []
+            r2 = np.sum(y[:, :d] ** 2, axis=1)
+            for k in range(y.shape[1]):
+                col = y[:, k]
+                scale3 = np.sum(np.abs(col) ** 3)
+                for mom, ref in (
+                    (np.sum(col ** 3), scale3),
+                    (np.sum(col * r2), np.sum(np.abs(col) * r2)),
+                    (np.sum(col ** 5), np.sum(np.abs(col) ** 5)),
+                ):
+                    if abs(mom) > 1e-7 * ref:
+                        if mom < 0.0:
+                            y[:, k] = -col
+                        break
+                else:
+                    if scale3 > 0.0:
+                        either.append(k)
+            may += [(y, np.array([-1.0 if k in some else 1.0 for k in range(y.shape[1])])) for q in range(len(either) + 1) for some in combinations(either, q)]
+        at.append(here)
+        frames.append(may)
+        units.append(_site_scales(may[0][0][:, :d])[0])
+    unit, ways = max(float(np.median(units)), 1e-300), []
+    for here, may in zip(at, frames):
+        best, same = None, []
+        for y, sign in may:
+            place = np.rint(y / (unit * _ROUND)) * _ROUND * sign + 0.0
+            key = place[np.lexsort(place.T[::-1])].astype(">f8").tobytes() if len(may) > 1 else b""
+            if best is None or key > best:
+                best, same = key, []
+            if key == best:
+                same.append((place, y * sign))
+        own[here], first = same[0]
+        ways.append([np.linalg.lstsq(first, y, rcond=None)[0] for _, y in same[1:]])
+        ways[-1] = list({np.round(way, 6).tobytes(): np.where(np.abs(way - np.rint(way)) < 1e-6, np.rint(way), way) for way in (w + 0.0 for w in ways[-1])}.values())
+    return own, unit, ways
 
 
 class SpatialComplex:
@@ -833,7 +886,7 @@ class SpatialComplex:
             self.sample_codes = np.zeros(self.N, dtype=np.int64)
 
         self.sample_indices: list[np.ndarray] = [np.where(self.sample_codes == s)[0] for s in range(self.n_samples)]
-        self.place, self.unit = _own_frame(self.coords, self.sample_codes)                  # all that follows is built there; lengths are told in the units of coords
+        self.place, self.unit, self.ways = _own_frame(self.coords, self.sample_codes)                  # all that follows is built there; lengths are told in the units of coords
 
         if self.n_samples == 1:
             edges, elen, star0, star1, measure, boundary, h0, L_omega, _, op_mode = _build_single_sample_geometry(
@@ -968,6 +1021,25 @@ class SpatialComplex:
         new.G0 = sp.csr_matrix((vals_g, (rows_g, cols_g)), shape=(self.N, self.N))
         new.G0.sort_indices()
         del rows_g, cols_g, vals_g
+        return new
+
+    def facing(self, X: np.ndarray | sp.spmatrix) -> "SpatialComplex":
+        """
+        The same tissue in that one of its frames in which cells that hold much (sum of the squares of a row of X) lie on the upper side of the first axis, then of the second. Only a
+        section that is its own mirror image has more than one: its shape does not tell which side is which, but what is in its cells does.
+        """
+        if not any(self.ways):
+            return self
+        much = np.asarray((X.multiply(X) if sp.issparse(X) else np.square(X, dtype=np.float64)).sum(axis=1), dtype=np.float64).ravel()
+        new = copy.copy(self)
+        new.place, new._smoother_cache = self.place.copy(), None
+        for here, ways in zip(self.sample_indices, self.ways):
+            lean = (much[here] - much[here].mean()) @ self.place[here]
+            size = float(np.linalg.norm(lean))
+            if ways and size > 0.0:
+                ways = [np.eye(self.ndim), *ways]
+                way = max(ways, key=lambda way: tuple(np.round(lean @ way / size, 9)))
+                new.place[here] = np.rint(self.place[here] @ way / _ROUND) * _ROUND + 0.0
         return new
 
     def build_stiffness(self, w_e: np.ndarray) -> sp.csr_matrix:

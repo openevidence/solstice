@@ -26,8 +26,17 @@ jobs:
           CIBW_TEST_REQUIRES: pytest
           CIBW_TEST_COMMAND: >-
             python -c "from solstice import _ordered" &&
-            python -m pytest -q {project}/tests/test_ordered.py
+            solstice --help &&
+            python -m pytest -q {project}/tests/test_ordered.py &&
+            python {project}/benchmarks/reproduce_public.py
         run: python -m cibuildwheel --output-dir dist
+      - name: Check the portable wheel
+        run: |
+          python -m venv portable
+          portable/bin/pip install dist/*-py3-none-any.whl pytest
+          portable/bin/solstice --help
+          portable/bin/python -m pytest -q tests/test_ordered.py
+          portable/bin/python benchmarks/reproduce_public.py
       - name: Check distributions
         run: twine check --strict dist/*
       - uses: actions/upload-artifact@v4
@@ -35,9 +44,44 @@ jobs:
           name: python-package-distributions
           path: dist/
 
+  build-native:
+    name: Native wheels for ${{ matrix.wheels }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - {runner: ubuntu-24.04-arm, wheels: manylinux_aarch64}
+          - {runner: macos-15, wheels: macosx_arm64}
+          - {runner: macos-15-intel, wheels: macosx_x86_64}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheels and check them
+        env:
+          CIBW_BUILD: cp3{10,11,12,13,14}-${{ matrix.wheels }}
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          CIBW_TEST_REQUIRES: pytest
+          CIBW_TEST_COMMAND: >-
+            python -c "from solstice import _ordered" &&
+            solstice --help &&
+            python -m pytest -q {project}/tests/test_ordered.py &&
+            python {project}/benchmarks/reproduce_public.py
+        run: |
+          python -m pip install --upgrade pip twine cibuildwheel
+          python -m cibuildwheel --output-dir dist
+      - name: Check distributions
+        run: twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions-${{ matrix.wheels }}
+          path: dist/
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, build-native]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -47,6 +91,6 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: python-package-distributions
           path: dist/
+          merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1

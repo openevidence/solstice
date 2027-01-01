@@ -604,7 +604,8 @@ class _Border:
             m = m_sum / ss[:, None]
             cov_r = sum(share_out(lambda b: (rb := Z[b] - s[b, None] * m[z[b]]).T @ rb, blocks_of(n, 32768))) / n
         w, V = np.linalg.eigh(cov_r)
-        T = V / np.sqrt(np.maximum(w, 1e-9 * max(float(w[-1]), 1e-300)))
+        w_least = 1e-9 * max(float(w[-1]), 1e-9 * float(np.mean(Z * Z)), 1e-300)             # where every cell is a domain, nothing is left within them
+        T = V / np.sqrt(np.maximum(w, w_least))
         _, d, Vt = np.linalg.svd((m - m.mean(axis=0)) @ T, full_matrices=False)
         self.T = T @ Vt[d > 1e-6 * max(float(d[0]), 1e-300)].T             # only the directions in which the domains differ
         self.m = m @ self.T

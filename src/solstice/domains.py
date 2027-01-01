@@ -1716,6 +1716,10 @@ class DomainModel:
     @workers
     def fit(self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix, n_domains: int | None = None, _allow_count_model: bool = True) -> DomainResult:
         """The domains of a tissue; n_domains: their number, if it is given."""
+        if np.ndim(X) != 2 or X.shape[0] != dec.N:
+            raise ValueError(f"X must have a row for each of the {dec.N} cells that coords names, and a column for every gene; its shape is {np.shape(X)}.")
+        if n_domains is not None and not 1 <= int(n_domains) <= dec.N:
+            raise ValueError(f"n_domains must be at least 1 and at most the number of cells ({dec.N}), got {n_domains}.")
         self._gene_units = self._of_totals = None
         # Recover primitive counts before duplicate-coordinate tie breaking so normalized inputs match raw byte-for-byte.
         use_count_model = bool(_allow_count_model and is_raw_integer_counts(X))
@@ -1730,7 +1734,8 @@ class DomainModel:
                 measured, told, X = one, np.sqrt(row_sums(one, one.data**2)), self._of_totals(one)
         else:
             measured = X
-        given, order = dec, self._cells_in_order(dec, measured)            # two cells at one place may differ in nothing but their total
+        given, dec = dec, dec.facing(X)
+        order = self._cells_in_order(dec, measured)                        # two cells at one place may differ in nothing but their total
         self._told = None if told is None else told[order]
         raw_sp_counts = bool(use_count_model and sp.issparse(X))
         dec, (X, self._genes) = dec.taken_in(order), in_one_order(X, order, dtype=np.float64 if (raw_sp_counts or not use_binary_model) else None)
@@ -2520,8 +2525,9 @@ class DomainModel:
         else:
             measured = X_new
         if given is not None:
-            order = self._cells_in_order(given, measured)
-            dec_new = given.taken_in(order)
+            dec_new = given.facing(X_new)
+            order = self._cells_in_order(dec_new, measured)
+            dec_new = dec_new.taken_in(order)
         X_new = in_one_order(X_new, order, self._genes)[0]
 
         N_new = X_new.shape[0]

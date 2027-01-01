@@ -12,6 +12,7 @@ import pytest
 import scipy.sparse as sp
 
 import solstice
+from solstice.anndata_io import _normalize_cp10k_log1p
 from solstice._pbx import (
     CODEC_DEFLATE,
     CODEC_NONE,
@@ -212,7 +213,7 @@ def test_pbx_end_to_end_parity_all_entry_points(tmp_path: Path):
     assert np.allclose(sv_raw.table["p_val"].to_numpy(), sv_st.table["p_val"].to_numpy(), rtol=0.0, atol=1e-12)
 
     lr = [("G0", "G1", ["G2"])]
-    cc_raw = m_raw.find_signaling(X, lr_pairs=lr)
+    cc_raw = m_raw.find_signaling(_normalize_cp10k_log1p(X), lr_pairs=lr)                   # the counts of a file are normalized
     cc_pbx = solstice.SOLSTICE(device="cpu", seed=0).find_signaling(pbx_path, lr_pairs=lr, domains=r_raw.domains)
     cc_st = solstice.find_signaling(pbx_path, domains=r_raw.domains, lr_pairs=lr)
     assert np.allclose(cc_raw.table["p_val"].to_numpy(), cc_pbx.table["p_val"].to_numpy(), rtol=0.0, atol=1e-12)
@@ -383,7 +384,7 @@ def test_pbx_stateful_unsorted_multislice_and_flat3d_reuse(tmp_path):
     m_p3 = solstice.SOLSTICE(device="cpu", seed=0); m_p3.fit(p_ms, n_domains=3)
     m_r3 = solstice.SOLSTICE(device="cpu", seed=0); m_r3.fit(X_ms, c_ms, samples=slices_unsorted, gene_names=gnames, n_domains=3)
     cc_p3 = m_p3.find_signaling(p_ms, lr_pairs=[("G0", "G1", ["G2"])])
-    cc_r3 = m_r3.find_signaling(X_ms, lr_pairs=[("G0", "G1", ["G2"])])
+    cc_r3 = m_r3.find_signaling(_normalize_cp10k_log1p(X_ms), lr_pairs=[("G0", "G1", ["G2"])])
     assert np.array_equal(cc_p3.table["p_val"].to_numpy(), cc_r3.table["p_val"].to_numpy())
 
     # Flat-3D (x, y, 0.0) and tilted flat-3D (x, y, x + y) .pbx files!

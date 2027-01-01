@@ -2,6 +2,33 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.28.0 (2026-12-31)
+
+This release makes results on rectangular arrays of evenly spaced spots independent of how the tissue lies, cuts false signaling calls where a receptor works in opposite ways in different places, and brings compiled kernels to ARM and macOS.
+
+- **Regular grids:** On rectangular arrays of evenly spaced square or hexagonal spots, domains and the p-values of spatial genes and signaling are now identical to the last digit after rotation, mirroring, scaling and shifting. Such a tissue is its own mirror image, so its outline does not tell which side is which; what its cells hold does. Where four spots form a square, both diagonals now count, each half.
+- **Real slides:** 42 of 42 slides give identical results in ten combinations of rotation, mirroring, 100-fold scale and shift, with the number of domains open and given. In v0.27.0 one slide did not with the number given.
+- **Receptors that work both ways:** In simulated tissue where nothing signals, but a receptor goes with its targets in some places and against them in others, 0 to 5% of pairs are called at p < 0.05, where v0.27.0 called 3 to 19%. If the ligand itself is a smooth field over the tissue, 15 to 18% still are (23 to 25% before). Planted responses are found as often as before on MERFISH and Visium slides.
+- **Range of a ligand:** Ranges of about 12 cell distances are read as 10.5, where they were read as 8. The typical error of ranges beyond direct contact falls from as much as 1.5-fold to less than 1.15-fold.
+- **Genes in noisy values:** Where counts cannot be recovered, a gene is now judged among cells of which as much was seen. Of 3,600 genes that do not vary in space, 15 are called in logarithms that were never corrected for depth (1,063 before). With the depths of 12 real slides, none of 17,431 such genes is called (243 before).
+- **Compiled kernels:** Wheels for Linux and macOS, each for x86-64 and ARM. They hold no debugging symbols and no C++ source, which stays in the source package.
+- **Missing values:** `find_svgs()` refuses NaN and infinite values with a clear error, as the other functions did already.
+- **Command line:** `solstice` refuses an output that cannot be written, `.gz` names, `-` and fewer than one domain before it computes anything, and says at once if `anndata` is missing.
+- **Clearer errors and smaller fixes:** Coordinates that do not match the number of cells and a number of domains below 1 or above the number of cells are named in the error. Counts from a `.pbx` file are normalized for signaling as they are for an AnnData object. As many domains as cells no longer gives numerical warnings.
+
+**Tradeoffs**
+
+- **Domains shift by chance:** Places are rounded to a thousandth of the cell spacing (a millionth before), so nearly every slide gives slightly different domains. On 15 cortical slides the median adjusted Rand index rises from 0.657 to 0.669 with the number of domains given and from 0.601 to 0.611 without. Over all 38 annotated slides the means are 0.541 as before and 0.482 (0.485 before). Single slides move by up to 0.09 in either direction; osmFISH falls by 0.05. The number of domains is the same on all 42 slides.
+- **Very many domains:** Of six simulated tissues with 48 domains and 36 gene programs, the number is right in five (six before). With 80 and 108 domains it is as before.
+- **Thinned data:** After keeping one count in ten, 36 of 240 refits agree with the full data below 0.80 when the number of domains is left open (27 before), and 38 when it is given (34 before).
+- **Depth that rises steeply across a very large tissue:** At 65,000 cells and a five-fold rise, 45 of 400 genes without a pattern are called in values with 2% noise (0 before), and 289 of 400 at 10% noise (190 before). Counts are not affected.
+- **Contact signals:** A ligand that acts by contact only is read as reaching 1.36 times its true range (1.2 before).
+- **Signaling time and memory:** On 8 threads and 10,000 to 640,000 cells, 16 pairs with named targets take 8 to 14% longer, and four pairs tested against every gene 11 to 30% longer. Twelve such pairs on 640,000 cells take the same time. Memory rises by about 4%, to 7.8 and 12.2 GiB for 16 and 12 pairs on 640,000 cells.
+- **Older models:** Older saved models still load cleanly; because coordinate rounding changed, an occasional border cell can change its label or confidence.
+- **Regular hexagons:** If the outline of the tissue is itself a regular hexagon, results can still change when it is turned.
+- **Single precision:** If coordinates are rotated in 32-bit floats, they are rounded on the way and results can differ.
+- **Constants:** Seven internal constants remain open, as before.
+
 ## v0.27.0 (2026-12-31)
 
 This release handles data that was normalized or scaled before it reached SOLSTICE. Differences in sequencing depth no longer show up as domains or spatial genes in such data, and signaling needs about half the memory.
