@@ -182,27 +182,33 @@ def slope_drops(leaves: tuple[int, ...], cells: int = 4096) -> tuple[np.ndarray,
     return mean, spread, float(np.max((drops - mean) / spread))
 
 
+def _unusual(gains: np.ndarray, slope: tuple[np.ndarray, np.ndarray, float]) -> np.ndarray:
+    """By how many spreads the gain drops more behind 2, 3, ... domains than it does on a slope."""
+    mean, spread, _ = slope
+    n = min(len(gains) - 1, len(mean))
+    return (gains[:n] - gains[1 : n + 1] - mean[:n]) / spread[:n]
+
+
 def count_from_gains(gains: np.ndarray, floor: float, slope: tuple[np.ndarray, np.ndarray, float]) -> tuple[int, bool]:
     """(count, whether the tissue is made of that many flat domains) from the logarithms of the gains, of their noise and of the drops on a slope: see above."""
-    mean, spread, most = slope
-    n = min(len(gains) - 1, len(mean))
-    unusual = np.where(gains[:n] > floor, (gains[:n] - gains[1 : n + 1] - mean[:n]) / spread[:n], -np.inf)
-    if n > 0 and unusual.max() > most:
+    drops = _unusual(gains, slope)
+    unusual = np.where(gains[: len(drops)] > floor, drops, -np.inf)
+    if len(drops) > 0 and unusual.max() > slope[2]:
         return 2 + int(unusual.argmax()), True
     real = np.cumsum(np.maximum(np.exp(gains) - np.exp(floor), 0.0))
     return 2 if real[-1] <= 0.0 else 2 + int(np.argmax(real >= (1.0 - WITHIN) * real[-1])), False
 
 
-def domain_count(smooth, Z: np.ndarray, removed: np.ndarray, stream: int = 5, only_flat: bool = False, finer: int = 1) -> tuple[int, dict]:
+def domain_count(smooth, Z: np.ndarray, removed: np.ndarray, stream: int = 5, only_flat: bool = False, finer: int = 1, above: int = 0) -> tuple[int, dict]:
     """
     smooth: gives the fields of all scales, one after another, for unsmoothed values of the cells; Z: these values; removed: Z minus its field of the
     finest scale; only_flat: the count is needed only if the tissue is flat, so the noise is not measured where no gain drops as it does behind flat domains;
-    finer: leaves to begin with, in units of FOREST.
+    finer: leaves to begin with, in units of FOREST; above: with only_flat, the count is needed only if it is larger than that.
     """
     at = np.linspace(0, len(Z) - 1, min(len(Z), CELLS)).astype(np.int64)
     T, fields = noise_metric(removed), [U[at] for U in smooth(Z)]
-    of = lambda finer, only_flat: _count(smooth, fields, Z[at], at, T, removed, _cuts(len(at), finer), finer, stream, only_flat)  # noqa: E731
-    k, info = found = of(finer, only_flat)
+    of = lambda finer, only_flat, above=0: _count(smooth, fields, Z[at], at, T, removed, _cuts(len(at), finer), finer, stream, only_flat, above)  # noqa: E731
+    k, info = found = of(finer, only_flat, above)
     while 2 * k >= FOREST[0][0] * finer and _cuts(len(at), 2 * finer) != _cuts(len(at), finer):
         finer *= 2
         k, info = of(finer, True)
@@ -213,14 +219,14 @@ def domain_count(smooth, Z: np.ndarray, removed: np.ndarray, stream: int = 5, on
 
 
 def _count(
-    smooth, fields: list[np.ndarray], Z: np.ndarray, at: np.ndarray, T: np.ndarray, removed: np.ndarray, cuts: list[tuple[int, bool]], finer: int, stream: int, only_flat: bool,
+    smooth, fields: list[np.ndarray], Z: np.ndarray, at: np.ndarray, T: np.ndarray, removed: np.ndarray, cuts: list[tuple[int, bool]], finer: int, stream: int, only_flat: bool, above: int = 0,
 ) -> tuple[int, dict]:
     """domain_count() from fields that are cut in one way. at: the cells that fields and Z consist of."""
     all_cuts = share_out(lambda U: cut_gains(U, Z, T, cuts, finer), fields)
     logs = [np.log(np.maximum(g, 1e-12 * max(float(g[0]), 1e-300))) for gains in all_cuts for g in gains]
     gains = np.mean([x[: min(map(len, logs))] for x in logs], axis=0)
     E, floors, slope = removed - removed.mean(axis=0), [], slope_drops(tuple(k for k, _ in cuts), 4096 * finer)
-    if only_flat and not count_from_gains(gains, -np.inf, slope)[1]:
+    if only_flat and not np.any(_unusual(gains, slope)[max(above - 1, 0) :] > slope[2]):      # then there are no more flat domains than that, whatever the noise is
         return 0, {"gains": np.exp(gains), "floor": 0.0, "exact": False, "twins": 0, "counts": []}
     while True:                                 # twins: 2, 4, 8, ... until every floor inside the 99.7 % Student interval gives the same count
         for a in range(len(floors), max(2, 2 * len(floors))):

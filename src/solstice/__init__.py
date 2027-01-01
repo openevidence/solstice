@@ -10,7 +10,7 @@ from .anndata_io import SOLSTICE
 from ._lr_resources import get_lr_resource
 from ._pbx import PbxReader, PbxError, is_pbx_source, read_pbx, load_pbx
 
-__version__ = "0.28.0"
+__version__ = "0.28.1"
 __all__ = [
     "SOLSTICE",
     "SpatialComplex",

@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use SOLSTICE in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "SOLSTICE: Unified Zero-Tuning Spatial Operator Learning for Tissue Domains, Spatially Variable Genes, and Causal Cell-Cell Signaling"
 type: software
-version: "0.28.0"
-date-released: "2026-12-31"
+version: "0.28.1"
+date-released: "2027-01-01"
 license: MIT
 repository-code: "https://github.com/openevidence/solstice"
 authors:

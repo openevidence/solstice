@@ -13,6 +13,7 @@ import scipy.sparse as sp
 from scipy.special import gammainc
 
 from .canonical import recover_exact_counts
+from .solver import blocks_of, share_out
 
 _EPS = float(np.finfo(np.float32).eps)
 _SURE = 4.0                                                                                 # times what rounding makes of a number is as far off as it can be
@@ -46,9 +47,17 @@ def _by_depths(value: np.ndarray, base: np.ndarray, gene: np.ndarray, genes: int
     of the same depth repeat any other ratio as well: they count once. And where so many ratios fall anywhere, some fall together.
     """
     ratio = value / base
-    o = np.lexsort((ratio, base, gene))
-    new = (np.diff(gene[o], prepend=-1) != 0) | (np.diff(np.log(base[o]), prepend=-np.inf) > near) | (np.abs(np.diff(np.log(ratio[o]), prepend=-np.inf)) > near)
-    ratio, gene = ratio[o[new]], gene[o[new]]
+    by_gene = sp.csr_matrix((np.arange(len(gene)), gene, [0, len(gene)]), shape=(1, genes)).tocsc()
+
+    def first(b: slice) -> np.ndarray:
+        """Of these genes, in order, one of the ratios that are the same at one depth."""
+        o = by_gene.data[by_gene.indptr[b.start] : by_gene.indptr[b.stop]]
+        o = o[np.lexsort((ratio[o], base[o], gene[o]))]
+        new = (np.diff(gene[o], prepend=-1) != 0) | (np.diff(np.log(base[o]), prepend=-np.inf) > near) | (np.abs(np.diff(np.log(ratio[o]), prepend=-np.inf)) > near)
+        return o[new]
+
+    some = np.concatenate(share_out(first, blocks_of(genes, 512)))
+    ratio, gene = ratio[some], gene[some]
     out, many = _agreeing(ratio, gene, genes, near)
     different = np.bincount(gene, minlength=genes)
     return out, (many > 1) & (genes * different * gammainc(np.maximum(many - 1, 1), different * near) < _CHANCE)
@@ -326,11 +335,13 @@ def row_sums(X: sp.csr_matrix, values: np.ndarray) -> np.ndarray:
     Of these values of the entries of X, none negative. They are added as whole multiples of a power of 2 that is so small for every row that nothing is lost but the last digit, and so large
     that every sum is exact: so it does not hang on the order of the genes.
     """
-    size = np.diff(X.indptr)
-    row, some = np.repeat(np.arange(X.shape[0]), size), size > 0
-    unit = np.ones(X.shape[0])
-    unit[some] = np.ldexp(1.0, np.maximum(np.frexp(np.maximum.reduceat(values, X.indptr[:-1][some]))[1] + np.frexp(size[some])[1] - 52, -1022)) if len(values) else 1.0
-    return np.bincount(row, np.rint(values / unit[row]), X.shape[0]) * unit
+    def of(b: slice) -> np.ndarray:
+        at, size = X.indptr[b.start : b.stop + 1], np.diff(X.indptr[b.start : b.stop + 1])
+        v, row, some, unit = values[at[0] : at[-1]], np.repeat(np.arange(len(size)), size), size > 0, np.ones(len(size))
+        unit[some] = np.ldexp(1.0, np.maximum(np.frexp(np.maximum.reduceat(v, (at[:-1] - at[0])[some]))[1] + np.frexp(size[some])[1] - 52, -1022)) if len(v) else 1.0
+        return np.bincount(row, np.rint(v / unit[row]), len(size)) * unit
+
+    return np.concatenate(share_out(of, blocks_of(X.shape[0], max(1, X.shape[0] * 2**20 // max(len(values), 1)))))
 
 
 class OfTotals:

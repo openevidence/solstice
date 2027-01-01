@@ -2,6 +2,20 @@
 
 All notable changes to SOLSTICE are documented in this file.
 
+## v0.28.1 (2027-01-01)
+
+This release makes large tissues with 12 or more domains fast again, keeps chance from splitting a tissue without structure, and speeds up gene tests on values that are no counts. All 38 annotated slides give the same domains as in v0.28.0.
+
+- **Large tissues:** Since v0.26.0, a tissue with at least 12 domains was searched for more of them with 48, 96, 192 and 384 gene programs, as long as all programs were real. In hundreds of thousands of cells nearly any program is. The search now goes on only if all new programs together tell at least as much as an earlier one does on average. A simulated tissue of 300,000 cells, 5,000 genes and 12 domains takes 3 to 4 minutes and less than 5 GiB on 8 threads (31 minutes and 38 GiB before). Tissues with 48, 80 and 108 domains are counted as before.
+- **Tissues without structure:** Whether there are domains at all is asked of one random half of the cells about the other. Where the answer is doubtful (a chance between 0.0001 and 0.01), two more ways to halve the cells are asked, and two of the three have to agree. None of 1,280 simulated tissues of 65,000 cells without structure is split (9 before), and none of 100 runs on correlated random noise (1 before).
+- **Genes in values that are no counts:** `find_svgs()` takes about 85 seconds for three slides with 2% noise (118 before). All results are the same to the last bit.
+
+**Tradeoffs**
+
+- **The faintest domains:** Domains at the limit of what can be told are missed more often. Where the genes of two halves of a tissue of 65,000 cells differ by about 2%, both halves are told apart in 1 of 40 simulated tissues (8 before); at 2.5% in 19 (22 before); at 3% or more as often as before.
+- **Large tissues with many strong programs:** One or two further searches still take place where new programs tell enough. In a tissue of 300,000 cells with 100 strong programs this takes about 1 GiB more than in v0.23.0, and no more time.
+- **Constants:** Seven internal constants remain open, as before.
+
 ## v0.28.0 (2026-12-31)
 
 This release makes results on rectangular arrays of evenly spaced spots independent of how the tissue lies, cuts false signaling calls where a receptor works in opposite ways in different places, and brings compiled kernels to ARM and macOS.

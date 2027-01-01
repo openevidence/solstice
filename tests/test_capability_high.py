@@ -60,7 +60,7 @@ def test_thirty_domains_on_twenty_five_genes(n_domains):
 
 def test_of_no_programs_none_is_shared():
     d = solstice.SpatialComplex(np.random.default_rng(2).uniform(0.0, 15.0, (200, 2)), device="cpu")
-    assert solstice.domains.DomainModel._agreed(solstice.domains.Neighbourhood(d.G0, d.place), np.zeros((200, 0)), None, d).shape == (0,)
+    assert solstice.domains.DomainModel._agreed(solstice.domains.Neighbourhood(d.G0, d.place), np.zeros((200, 0)), None, d)[0].shape == (0,)
 
 
 def _packed(side: int, jitter: float, seed: int) -> np.ndarray:

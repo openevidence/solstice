@@ -453,33 +453,41 @@ def recover_exact_counts(
     row_nnz = np.diff(indptr)
     rows_of_nz = np.repeat(np.arange(N, dtype=np.int64), row_nnz)
 
-    def _try_y(y_arr: np.ndarray, rel_err_y: np.ndarray, mode_tag: str):
+    def _whole(y_arr: np.ndarray, rel_err_y: np.ndarray, rows: np.ndarray, n: int) -> tuple[np.ndarray | None, dict]:
+        """Every value as a whole multiple, in the first n cells."""
         if float(np.min(y_arr)) <= 0.0 or not np.all(np.isfinite(y_arr)):
-            return None, {"verified": False, "mode": mode_tag, "reason": "non_positive"}
-        y_min_row = np.full(N, np.inf, dtype=np.float64)
-        np.minimum.at(y_min_row, rows_of_nz, y_arr)
-        re_min_row = np.zeros(N, dtype=np.float64)
-        is_min = y_arr <= y_min_row[rows_of_nz] * (1.0 + 1e-12)
-        np.maximum.at(re_min_row, rows_of_nz[is_min], rel_err_y[is_min])
-        c_est = y_arr / y_min_row[rows_of_nz]
+            return None, {"reason": "non_positive"}
+        y_min_row = np.full(n, np.inf, dtype=np.float64)
+        np.minimum.at(y_min_row, rows, y_arr)
+        re_min_row = np.zeros(n, dtype=np.float64)
+        is_min = y_arr <= y_min_row[rows] * (1.0 + 1e-12)
+        np.maximum.at(re_min_row, rows[is_min], rel_err_y[is_min])
+        c_est = y_arr / y_min_row[rows]
         if float(np.max(c_est)) > 1e7:
-            return None, {"verified": False, "mode": mode_tag, "reason": "ratio_overflow"}
-        bound_1 = 4.0 * eps * c_est * (rel_err_y + re_min_row[rows_of_nz] + 2.0)
+            return None, {"reason": "ratio_overflow"}
+        bound_1 = 4.0 * eps * c_est * (rel_err_y + re_min_row[rows] + 2.0)
         if error is not None and np.any(bound_1 >= 0.5):                   # any number is as near to a whole one
-            return None, {"verified": False, "mode": mode_tag, "reason": "ambiguous_bound"}
+            return None, {"reason": "ambiguous_bound"}
         c_rnd = np.rint(c_est)
         ok = (c_rnd >= 1.0) & (np.abs(c_est - c_rnd) <= np.maximum(bound_1, 4.0 * eps))
-        n_gcd_rows = 0
-        if not np.all(ok):
-            bad = ~ok
-            bad_rows = np.unique(rows_of_nz[bad])
-            m = _count_multipliers(c_est[bad], np.maximum(bound_1[bad], 4.0 * eps), rows_of_nz[bad], N)
-            if np.any(m[bad_rows] == 1):
-                return None, {"verified": False, "mode": mode_tag, "n_fail": int(np.sum(bad))}
-            c_rnd = _verify_count_ray(c_est, np.maximum(bound_1, 4.0 * eps), rows_of_nz, m)
+        if np.all(ok):
+            return c_rnd, {"n_gcd_rows": 0}
+        bad = ~ok
+        bad_rows = np.unique(rows[bad])
+        m = _count_multipliers(c_est[bad], np.maximum(bound_1[bad], 4.0 * eps), rows[bad], n)
+        c_rnd = None if np.any(m[bad_rows] == 1) else _verify_count_ray(c_est, np.maximum(bound_1, 4.0 * eps), rows, m)
+        return c_rnd, {"n_fail": int(np.sum(bad))} if c_rnd is None else {"n_gcd_rows": len(bad_rows)}
+
+    def _try_y(y_arr: np.ndarray, rel_err_y: np.ndarray, mode_tag: str):
+        few = min(64, N)                                                   # every cell is judged by itself, so values that are no counts are seen to be none on the first cells
+        c_rnd = y_arr
+        for n in dict.fromkeys((few, N)):
+            some = slice(0, int(indptr[n]))
+            if some.stop:
+                c_rnd, found = _whole(y_arr[some], rel_err_y[some], rows_of_nz[some], n)
             if c_rnd is None:
-                return None, {"verified": False, "mode": mode_tag, "n_fail": int(np.sum(bad))}
-            n_gcd_rows = len(bad_rows)
+                return None, {"verified": False, "mode": mode_tag, **found}
+        n_gcd_rows = found["n_gcd_rows"]
         if float(np.max(c_rnd)) < 2.0:
             return None, {"verified": False, "mode": mode_tag, "reason": "binary_or_constant"}
         c_min_row = np.full(N, np.inf, dtype=np.float64)

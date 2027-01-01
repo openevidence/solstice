@@ -1677,15 +1677,15 @@ class DomainModel:
 
 
     @staticmethod
-    def _deal(dec: SpatialComplex) -> np.ndarray:
+    def _deal(dec: SpatialComplex, again: int = 0) -> np.ndarray:
         """
         Fold of every cell. Every handful of neighbours is dealt out over all folds at random, the same way in every piece, so that copies of a tissue fall apart
-        alike. The same tissue is always dealt the same way.
+        alike. The same tissue is always dealt the same way, and another one if it is dealt again.
         """
         piece = sp.csgraph.connected_components(dec.G0, directed=False)[1]
         piece[np.bincount(piece)[piece] < FOLDS] = -1                      # crumbs of tissue share their folds
         o, group, place = compact_groups(dec.place, piece, np.arange(dec.N), FOLDS)
-        deal = np.random.default_rng([3, 717]).permuted(np.tile(np.arange(FOLDS), (int(group.max()) + 1, 1)), axis=1)
+        deal = np.random.default_rng([3, 717, again][: 2 + (again > 0)]).permuted(np.tile(np.arange(FOLDS), (int(group.max()) + 1, 1)), axis=1)
         fold = np.empty(dec.N, dtype=np.int64)
         fold[o] = deal[group, place]
         return fold
@@ -1849,9 +1849,13 @@ class DomainModel:
         def wider():
             """
             Twice as many programs, and again, as long as each of those that were found is one that cells which had no part in it share with their contacts: then there may be more. Of the
-            new ones those are given of which this is true. Yields how many were looked for before, and what on_programs() makes of all.
+            new ones those are given of which this is true. If all new ones together tell less of what places have in common than one of those before, they make no domains: with very many
+            cells there is no end of such. Yields how many were looked for before, and what on_programs() makes of all.
             """
-            most, there = PROGRAMS, more and self._agreed(t, Z_free[:, :PROGRAMS], s_exp, dec).all()
+            if not more:
+                return
+            most, (there, much) = PROGRAMS, self._agreed(t, Z_free[:, :PROGRAMS], s_exp, dec)
+            there, much = bool(there.all()), float(much.sum())
             while there:
                 W, A, _ = self._programs(dec, X_work, mu, keep_sp, w_g, t, X_csc=X_csc, X_csr=X_csr, most=2 * most)
                 found = W.shape[1]
@@ -1859,8 +1863,11 @@ class DomainModel:
                     break
                 W, W_free, Q, Q_free, last = on_programs(W, A)
                 stay = np.ones(Q.shape[1], dtype=bool)
-                stay[most:found] = self._agreed(t, Q_free[:, most:found], s_exp, dec)
-                there = found == 2 * most and bool(stay.all())
+                stay[most:found], new = self._agreed(t, Q_free[:, most:found], s_exp, dec)
+                new = float(new[stay[most:found]].sum())
+                if new < much / most:
+                    break
+                there, much = found == 2 * most and bool(stay.all()), much + new
                 yield most, (W[:, stay], [P[:, stay] for P in W_free], Q[:, stay], Q_free[:, stay], int(stay[:last].sum()))
                 most *= 2
 
@@ -1872,8 +1879,8 @@ class DomainModel:
             self._share, self._groups = self.maps.fit(t, Z, Z_free, fold % 2 == 0, s_exp, k)
             return self._share.argmax(axis=1)
 
-        def count(cells: np.ndarray, Z_free: np.ndarray, finer: int, only_flat: bool = False) -> tuple[int, dict]:
-            """Number of domains among some of the cells, as if the others had not been measured. only_flat: it is needed only if they are flat."""
+        def count(cells: np.ndarray, Z_free: np.ndarray, finer: int, only_flat: bool = False, above: int = 0) -> tuple[int, dict]:
+            """Number of domains among some of the cells, as if the others had not been measured. only_flat: it is needed only if they are flat; above: and if there are more than that."""
             here, values = np.zeros(N), Z_free[cells]
             here[cells] = 1.0 if s_exp is None else s_exp[cells]
 
@@ -1882,7 +1889,7 @@ class DomainModel:
                 full[cells] = F
                 return (U[cells] for U in t.rounds(full, here, rounds))
 
-            return domain_count(smooth, values, values - next(smooth(values, (FINEST,))), only_flat=only_flat, finer=finer)
+            return domain_count(smooth, values, values - next(smooth(values, (FINEST,))), only_flat=only_flat, finer=finer, above=above)
 
         if n_domains is not None:
             for most, programs in wider() if int(n_domains) > PROGRAMS + 1 else ():
@@ -1893,14 +1900,17 @@ class DomainModel:
             domains = cut(int(n_domains))
         else:
             varied = float(np.sum((Z - Z.mean(axis=0)) ** 2)) > 1e-12 * max(Z.size, 1)
-            self.cv_pval_ = self._by_chance(dec, X_work, total, t, fold, X_csc=X_csc, X_csr=X_csr, disjoint_sections=between.shape[1] > 0) if varied and dec.E > 0 else 1.0
+            by_chance = lambda fold: self._by_chance(dec, X_work, total, t, fold, X_csc=X_csc, X_csr=X_csr, disjoint_sections=between.shape[1] > 0)  # noqa: E731
+            self.cv_pval_ = by_chance(fold) if varied and dec.E > 0 else 1.0
+            if _NULL_ALPHA**2 <= self.cv_pval_ < _NULL_ALPHA:              # which half of the cells was asked about the other is chance: if that may be all, two of three have to say so
+                self.cv_pval_ = float(np.median([self.cv_pval_, *(by_chance(self._deal(dec, again)) for again in (1, 2))]))
             k_sel = 1
             if self.cv_pval_ < _NULL_ALPHA:
                 k_sel, self.count_info_ = count(everyone, Z_free, finer)
                 # r programs tell r + 1 domains apart. Where there are half as many domains as programs or leaves, more of both are looked at. If the tissue on these is made of more flat
                 # domains than that, they are needed; otherwise what else varies in it only blurs the maps, and it is left out
                 for most, programs in wider() if 2 * k_sel >= min(PROGRAMS, FOREST[0][0]) else ():
-                    k, info = count(everyone, programs[3], 2 * most // PROGRAMS, only_flat=True)
+                    k, info = count(everyone, programs[3], 2 * most // PROGRAMS, only_flat=True, above=most + 1)
                     if info["exact"] and k > most + 1:
                         (V, V_free, Z, Z_free, first), k_sel, self.count_info_, finer = programs, k, info, 2 * most // PROGRAMS
             domains = cut(k_sel)
@@ -2440,18 +2450,18 @@ class DomainModel:
         return min(1.0, asked * least)
 
     @staticmethod
-    def _agreed(t: Neighbourhood, Z: np.ndarray, s: np.ndarray | None, dec: SpatialComplex) -> np.ndarray:
-        """Which columns of Z cells have in common with their contacts, by more than chance."""
+    def _agreed(t: Neighbourhood, Z: np.ndarray, s: np.ndarray | None, dec: SpatialComplex) -> tuple[np.ndarray, np.ndarray]:
+        """Which columns of Z cells have in common with their contacts, by more than chance; and how much of every column it is."""
         if Z.shape[1] == 0:
-            return np.zeros(0, dtype=bool)
+            return np.zeros(0, dtype=bool), np.zeros(0)
         s = np.ones(dec.N) if s is None else s
         both = np.array(share_out(lambda j: [a.sum() for a in agreement(Z[:, [j]], s, t.contacts, dec.sample_codes, dec.n_samples)], list(range(Z.shape[1]))))
-        return ndtr(-both[:, 0] / np.sqrt(np.maximum(both[:, 1], 1e-300))) < _NULL_ALPHA / Z.shape[1]
+        return ndtr(-both[:, 0] / np.sqrt(np.maximum(both[:, 1], 1e-300))) < _NULL_ALPHA / Z.shape[1], both[:, 0]
 
     @classmethod
     def _shared(cls, t: Neighbourhood, Z: np.ndarray, s: np.ndarray | None, dec: SpatialComplex) -> np.ndarray:
         """The same, or all of them if there are none."""
-        there = cls._agreed(t, Z, s, dec)
+        there = cls._agreed(t, Z, s, dec)[0]
         return there if there.any() else ~there
 
     def _whole(self, dec: SpatialComplex, t: Neighbourhood, total: np.ndarray, z: np.ndarray, project, keep: bool) -> np.ndarray:

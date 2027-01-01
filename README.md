@@ -11,8 +11,8 @@ SOLSTICE finds spatial tissue regions, spatially variable genes, and cell-cell s
 ![SOLSTICE benchmarks across 15 real slides, scaling, and controls](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig_benchmarks.png)
 
 - **Accurate domains without being told how many:** On 15 public slides of human and mouse cortex, SOLSTICE infers the number of domains itself and reaches a median adjusted Rand index (ARI, 1 = identical to the expert annotation) of **0.61**. That is 0.12 to 0.43 above STAGATE, BANKSY, GraphST, BayesSpace, SpaGCN, and Scanpy + Leiden. Given the number, it reaches **0.67**. In other tissues, where every method is given the number, accuracy is about level with BANKSY and Scanpy + Leiden.
-- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **8.2 seconds** and **0.60 GiB** of memory on 8 CPU threads. A simulated tissue of 2 million cells and 5,000 genes, 1% of the values nonzero, takes **6.1 minutes** and **12 GiB** on 8 threads of an AMD EPYC processor; denser data takes longer.
-- **Few false discoveries:** No false call in 480 control runs (tissue without structure, uneven sequencing depth, mixed cell sizes, shuffled, rotated and mirrored tissue), and about 1 false split per 100 runs on correlated random noise, alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
+- **Fast on CPU and scales to millions of cells:** Real slides finish in a geometric mean of **8.3 seconds** and **0.60 GiB** of memory on 8 CPU threads. A simulated tissue of 2 million cells and 5,000 genes, 1% of the values nonzero, takes **6.1 minutes** and **12.5 GiB** on 8 threads of an AMD EPYC processor; denser data takes longer.
+- **Few false discoveries:** No failure in 580 control runs (tissue without structure, correlated random noise, uneven sequencing depth, mixed cell sizes, shuffled, rotated and mirrored tissue), alongside **0.941** cortical layer marker AUROC across human DLPFC slides.
 
 ## Cell-Cell Signaling
 
@@ -66,11 +66,11 @@ SOLSTICE builds an intrinsic coordinate frame and cellular neighborhood graph fr
 
 ## Limitations & Tradeoffs
 
-- **Correlated random noise:** On pure correlated Gaussian noise with no spatial domains, automatic domain-count selection produces roughly 1 false split per 100 runs. None of 48 structureless slides of 65,000 cells is split, whether raw counts or normalized values with very uneven depth are passed.
+- **Very faint domains:** Where it is doubtful whether there are domains at all, two of three random ways to halve the cells have to agree. None of 1,280 simulated tissues of 65,000 cells without structure and none of 100 runs on correlated random noise is split. The price is that domains at the limit of what can be told are missed: where the genes of two halves of such a tissue differ by about 2%, they are told apart in 1 of 40 tissues, and at 3% in 36 of 40.
 - **Rotation:** Results are identical after rotation when coordinates are kept in double precision. Rotated in 32-bit floats they are rounded on the way, and some cells can change their domain. The same can happen where the outline of the tissue is a regular hexagon.
 - **Pass counts where you have them:** Exact counts are recovered from log-normalized and gene-scaled values. Where that is impossible, as in noisy or denoised values, cells are brought to one total and compared with cells of which as much was seen. Where depth rises five-fold across a tissue of 65,000 cells, about 1 in 10 genes without a pattern is still called at 2% noise, and about 7 in 10 at 10%.
 - **Narrow gaps in 3D:** Two sheets of cells that face each other across an empty gap of less than about two cell spacings are still linked.
-- **Many domains take longer:** Where 12 or more domains are found, the tissue is looked at a second time in finer detail; a simulated tissue with 108 domains took about 7 times as long as when at most 32 were looked for.
+- **Many domains take longer:** Where 12 or more domains are found, further gene programs are looked for. If they tell enough, the tissue is looked at again in finer detail, up to three times over. A simulated tissue of 300,000 cells, 13 domains and 100 strong programs takes 4 to 5 minutes and 7 GiB on 8 threads.
 - **Signaling memory, contact range & flipping slopes:** Large signaling runs use more memory (8 to 12 GB at 640,000 cells), and a ligand that acts by contact only is read as reaching about a third farther than it does. Where a receptor works in opposite ways in different places, 0–5% of null pairs are called at p < 0.05, but 15–18% if the ligand is a smooth field over the tissue.
 
 ## Citation & License
